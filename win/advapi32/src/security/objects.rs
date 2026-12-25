@@ -11,11 +11,16 @@ use crate::text::{astr, wstr};
 use crate::{fail, reg};
 use alloc::vec::Vec;
 use opos_rtl::security::descriptor::{DACL_PRESENT, Descriptor};
-use opos_rtl::security::sddl::{DACL, GROUP, LABEL, OWNER, SACL};
+use opos_rtl::security::sddl::{DACL, GROUP, OWNER, SACL};
 use opos_rtl::security::{accounts, acl, raw};
 
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+
+/// PROTECTED_DACL_SECURITY_INFORMATION and its opposite: whether what the
+/// object lies in may add to its list, which nothing in OpOS does.
+const PROTECTED: u32 = 0x8000_0000;
+const UNPROTECTED: u32 = 0x2000_0000;
 
 /// SE_OBJECT_TYPE.
 const SE_FILE_OBJECT: u32 = 1;
@@ -44,7 +49,7 @@ fn descriptor_of(kind: u32, what: u32) -> Result<Descriptor, u32> {
         owner: asked(OWNER, accounts::user),
         group: asked(GROUP, accounts::primary_group),
         sacl: None,
-        dacl: (what & DACL != 0).then(|| acl::build(&[everyone])),
+        dacl: if what & DACL != 0 { acl::build(&[everyone]) } else { None },
     })
 }
 
@@ -53,6 +58,10 @@ fn accept(kind: u32, what: u32, wanted: &Descriptor) -> Result<(), u32> {
     if what & SACL != 0 {
         return Err(ERROR_PRIVILEGE_NOT_HELD);
     }
+    // The integrity label, attributes, scopes, a backup of all: OpOS has none.
+    if what & !(OWNER | GROUP | DACL | PROTECTED | UNPROTECTED) != 0 {
+        return Err(ERROR_NOT_SUPPORTED);
+    }
     let missing = what & OWNER != 0 && wanted.owner.is_none() || what & GROUP != 0 && wanted.group.is_none();
     if missing {
         return Err(ERROR_INVALID_SECURITY_DESCR);
@@ -60,7 +69,7 @@ fn accept(kind: u32, what: u32, wanted: &Descriptor) -> Result<(), u32> {
     let same = |bit, part: &Option<Vec<u8>>, is: fn() -> Vec<u8>| what & bit == 0 || part.as_deref() == Some(&is()[..]);
     let as_is = same(OWNER, &wanted.owner, accounts::user) && same(GROUP, &wanted.group, accounts::primary_group);
     let open = what & DACL == 0 || wanted.is_open(all_access(kind));
-    if as_is && open && what & LABEL == 0 { Ok(()) } else { Err(ERROR_NOT_SUPPORTED) }
+    if as_is && open { Ok(()) } else { Err(ERROR_NOT_SUPPORTED) }
 }
 
 fn last_error() -> u32 {

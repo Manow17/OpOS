@@ -216,7 +216,8 @@ pub extern "system" fn CreateProcessWithLogonW(
 }
 
 /// Starts a program as the user, whose every token is. Without a token it
-/// is the calling program's.
+/// is the calling program's. A new process has every privilege again, so a
+/// token that lost some cannot be given to one.
 ///
 /// # Safety
 /// As for `CreateProcessW`.
@@ -235,9 +236,10 @@ pub unsafe extern "system" fn CreateProcessAsUserW(
     information: *mut u8,
 ) -> i32 {
     if token != 0 {
-        match with(token, |t| t.kind()) {
-            Ok(Kind::Primary) => {}
-            Ok(Kind::Impersonation) => return fail(ERROR_ACCESS_DENIED),
+        match with(token, |t| (t.kind(), t.held.load(Ordering::Acquire))) {
+            Ok((Kind::Primary, privilege::HELD)) => {}
+            Ok((Kind::Primary, _)) => return fail(ERROR_NOT_SUPPORTED),
+            Ok((Kind::Impersonation, _)) => return fail(ERROR_ACCESS_DENIED),
             Err(error) => return fail(error),
         }
     }

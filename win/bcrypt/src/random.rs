@@ -30,8 +30,7 @@ pub unsafe extern "system" fn BCryptGenRandom(h: usize, buffer: *mut u8, length:
         }
         require(!buffer.is_null() && flags & !(USE_SYSTEM_PREFERRED_RNG | USE_ENTROPY_IN_BUFFER) == 0)?;
         // SAFETY: the caller's buffer.
-        opos_dllrt::gen_random(unsafe { core::slice::from_raw_parts_mut(buffer, length as usize) });
-        Ok(())
+        opos_dllrt::gen_random(unsafe { core::slice::from_raw_parts_mut(buffer, length as usize) })
     };
     code(fill())
 }

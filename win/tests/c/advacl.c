@@ -210,11 +210,98 @@ static void checks(void) {
     CloseHandle(primary);
 }
 
+/* An entry of each kind for Everyone alone, and before one that allows. The
+   kinds for objects are for one kind of object or for all. */
+static void kinds(void) {
+    static const BYTE all[] = {0, 1, 4, 5, 6, 9, 10, 11, 12}, world[12] = {1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0};
+    GENERIC_MAPPING mapping = {1, 2, 4, 7};
+    HANDLE primary, token;
+    int k, one, more;
+    OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &primary);
+    DuplicateToken(primary, SecurityImpersonation, &token);
+    for (k = 0; k < (int)sizeof all; k++)
+        for (one = 0; one < 2; one++)
+            for (more = 0; more < 2; more++) {
+                DWORD list[40] = {4}, granted = 0, most = 0, error;
+                BYTE *acl = (BYTE *)list, *ace = acl + 8;
+                BOOL objects = all[k] == 5 || all[k] == 6 || all[k] == 11 || all[k] == 12, status = 9, ok;
+                int body = !objects ? 8 : one ? 28 : 12, end = 8 + body + 12;
+                PRIVILEGE_SET set;
+                DWORD size = sizeof set;
+                SECURITY_DESCRIPTOR sd;
+                ACCESS_MASK rights = 0;
+                TRUSTEEA who;
+                if (one && !objects)
+                    continue;
+                ace[0] = all[k];
+                ace[2] = (BYTE)(body + 12);
+                ace[4] = 1;
+                if (objects)
+                    ace[8] = (BYTE)one;
+                if (one)
+                    memset(ace + 12, 7, 16);
+                memcpy(ace + body, world, 12);
+                if (more) {
+                    acl[end + 2] = 20;
+                    acl[end + 4] = 3;
+                    memcpy(acl + end + 8, world, 12);
+                    end += 20;
+                }
+                acl[2] = (BYTE)end;
+                acl[4] = (BYTE)(1 + more);
+                InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+                SetSecurityDescriptorOwner(&sd, (PSID)world, FALSE);
+                SetSecurityDescriptorGroup(&sd, (PSID)world, FALSE);
+                SetSecurityDescriptorDacl(&sd, TRUE, (ACL *)acl, FALSE);
+                printf("kind %d, for %s%s: valid %d", all[k], one ? "one" : "all", more ? ", then all may" : "", IsValidAcl((ACL *)acl));
+                SetLastError(0);
+                ok = AccessCheck(&sd, token, 1, &mapping, &set, &size, &granted, &status);
+                error = GetLastError();
+                size = sizeof set;
+                AccessCheck(&sd, token, MAXIMUM_ALLOWED, &mapping, &set, &size, &most, &status);
+                printf(", check %d/%lu %lx, most %lx", ok, error, granted, most);
+                BuildTrusteeWithSidA(&who, (PSID)world);
+                error = GetEffectiveRightsFromAclA((ACL *)acl, &who, &rights);
+                /* (Alone, one for one kind of object is some other error on Windows.) */
+                if (!one || more)
+                    printf(", effective %lu %lx", error, rights);
+                printf("\n");
+            }
+    CloseHandle(token);
+    CloseHandle(primary);
+}
+
+/* As many entries as a list can hold, and one more. */
+static void longest(void) {
+    static EXPLICIT_ACCESSA entries[1821];
+    static struct {
+        BYTE start[8];
+        DWORD parts[5];
+    } sids[1821];
+    int i, count;
+    for (i = 0; i < 1821; i++) {
+        memcpy(sids[i].start, "\1\5\0\0\0\0\0\5", 8);
+        sids[i].parts[0] = 21;
+        sids[i].parts[4] = 1000 + i;
+        entries[i].grfAccessPermissions = 1;
+        entries[i].grfAccessMode = GRANT_ACCESS;
+        BuildTrusteeWithSidA(&entries[i].Trustee, &sids[i]);
+    }
+    for (count = 1820; count <= 1821; count++) {
+        ACL *acl = NULL;
+        DWORD error = SetEntriesInAclA(count, entries, NULL, &acl);
+        printf("%d entries: %lu, %d bytes\n", count, error, acl ? acl->AclSize : 0);
+        LocalFree(acl);
+    }
+}
+
 int main(void) {
     lists();
     descriptors();
     texts();
     trustees();
     checks();
+    kinds();
+    longest();
     return 0;
 }

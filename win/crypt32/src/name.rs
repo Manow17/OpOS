@@ -3,7 +3,9 @@
 //! Measured on Windows 11 (crcert.c, crcode.c): values with `, + = " < > # ;`,
 //! line ends or outer blanks stand in quotes; a certificate's simple name is
 //! its CN, else OU, O or mail, else its first one; its DNS name is that among
-//! its other names, else the CN; what does not fit is cut off.
+//! its other names, else the CN; what does not fit is cut off. A name with a
+//! NUL inside is given as an empty one: a program would take what stands before
+//! it for all of it (crtrust.c).
 
 use crate::context::{Node, Shared};
 use crate::der;
@@ -208,12 +210,17 @@ unsafe fn give<T: Copy + Default>(text: &[T], out: *mut T, room: u32) -> u32 {
     n as u32 + 1
 }
 
+/// The name, or an empty one if it has a NUL.
+fn whole(name: Vec<u16>) -> Vec<u16> {
+    if name.contains(&0) { Vec::new() } else { name }
+}
+
 /// # Safety
 /// `name` is the caller's blob, `out` null or has room for `room`.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CertNameToStrW(_encoding: u32, name: *const Blob, how: u32, out: *mut u16, room: u32) -> u32 {
     // SAFETY: the caller's word.
-    unsafe { give(&to_text((*name).bytes(), how), out, room) }
+    unsafe { give(&whole(to_text((*name).bytes(), how)), out, room) }
 }
 
 /// # Safety
@@ -221,7 +228,7 @@ pub unsafe extern "system" fn CertNameToStrW(_encoding: u32, name: *const Blob, 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CertNameToStrA(_encoding: u32, name: *const Blob, how: u32, out: *mut u8, room: u32) -> u32 {
     // SAFETY: the caller's word.
-    unsafe { give(&to_narrow(&to_text((*name).bytes(), how)), out, room) }
+    unsafe { give(&to_narrow(&whole(to_text((*name).bytes(), how))), out, room) }
 }
 
 // ------------------------------------------ a certificate's names ----
@@ -317,7 +324,7 @@ pub unsafe extern "system" fn CertGetNameStringW(node: *const Node, kind: u32, f
     // SAFETY: the caller's word.
     let name = locked(|| unsafe { name_string(&(*node).shared, kind, flags, para) });
     // SAFETY: the same.
-    unsafe { give(&name.unwrap_or_default(), out, room) }
+    unsafe { give(&whole(name.unwrap_or_default()), out, room) }
 }
 
 /// # Safety
@@ -327,7 +334,7 @@ pub unsafe extern "system" fn CertGetNameStringA(node: *const Node, kind: u32, f
     // SAFETY: the caller's word.
     let name = locked(|| unsafe { name_string(&(*node).shared, kind, flags, para) });
     // SAFETY: the same.
-    unsafe { give(&to_narrow(&name.unwrap_or_default()), out, room) }
+    unsafe { give(&to_narrow(&whole(name.unwrap_or_default())), out, room) }
 }
 
 // ---------------------------------------------- text to a name ----

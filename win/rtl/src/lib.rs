@@ -48,6 +48,7 @@ pub mod num;
 pub mod path;
 pub mod pe;
 pub mod scan;
+pub mod secret;
 pub mod security;
 pub mod sort;
 pub mod time;

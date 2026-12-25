@@ -30,6 +30,16 @@ pub fn rsa_numbers(key: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((r.unsigned().ok()?, r.unsigned().ok()?))
 }
 
+/// Whether an RSA key is so short that nobody may rely on it: Windows takes
+/// none below 1024 bits in a chain, though it still checks its signatures.
+pub fn is_weak(key: &KeyInfo) -> bool {
+    let bits = |n: &[u8]| {
+        let zeros = n.iter().take_while(|&&b| b == 0).count();
+        n.get(zeros).map_or(0, |first| 8 * (n.len() - zeros) - first.leading_zeros() as usize)
+    };
+    key.algorithm.oid == oid::RSA && rsa_numbers(key.key.0).is_none_or(|(n, _)| bits(n) < 1024)
+}
+
 /// Whether `key` made the signature.
 pub fn check(signed: &Signed, key: &KeyInfo) -> Result<(), u32> {
     let algorithm = &signed.algorithm.oid;

@@ -100,7 +100,7 @@ fn privileges(token: &State) -> Vec<u8> {
 fn default_dacl() -> Vec<u8> {
     const GENERIC_ALL: u32 = 0x1000_0000;
     let system = opos_rtl::security::sid::new(5, &[18]);
-    acl::build(&[accounts::user(), accounts::administrators(), system].map(|sid| acl::ace(acl::ALLOWED, 0, GENERIC_ALL, &sid)))
+    acl::build(&[accounts::user(), accounts::administrators(), system].map(|sid| acl::ace(acl::ALLOWED, 0, GENERIC_ALL, &sid))).unwrap_or_default()
 }
 
 /// TOKEN_STATISTICS.

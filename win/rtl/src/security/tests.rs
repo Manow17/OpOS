@@ -47,10 +47,18 @@ fn views_check() {
     assert_eq!(sid::view(&sid), Some(&sid[..]));
     assert_eq!(sid::view(&sid[..15]), None);
     assert_eq!(sid::view(&[1, 16, 0, 0, 0, 0, 0, 5]), None);
-    let mut list = acl::build(&[acl::ace(acl::ALLOWED, 0, 1, &sid)]);
+    let mut list = acl::build(&[acl::ace(acl::ALLOWED, 0, 1, &sid)]).unwrap();
     assert!(acl::view(&list).is_some());
     list[4] = 2;
     assert!(acl::view(&list).is_none(), "an entry beyond the end");
+}
+
+#[test]
+fn lists_end_at_64_kib() {
+    let entry = acl::ace(acl::ALLOWED, 0, 1, &named("BA"));
+    let most = (usize::from(u16::MAX) - acl::HEADER) / entry.len();
+    assert_eq!(acl::view(&acl::build(&vec![&entry; most]).unwrap()).map(|a| acl::aces(a).count()), Some(most));
+    assert_eq!(acl::build(&vec![&entry; most + 1]), None);
 }
 
 #[test]
@@ -136,7 +144,7 @@ fn descriptors_as_bytes() {
 fn changed(old: &str, changes: &[(Mode, u32, u8, &str)]) -> String {
     let mut d = sddl::parse(old, &machine()).unwrap();
     let changes: Vec<Change> = changes.iter().map(|&(mode, mask, inheritance, sid)| Change { mode, mask, inheritance, sid: named(sid) }).collect();
-    d.dacl = Some(change(d.dacl.as_deref(), &changes));
+    d.dacl = change(d.dacl.as_deref(), &changes);
     sddl::format(&d, 4, &machine()).unwrap()
 }
 
@@ -193,10 +201,15 @@ fn what_lists_grant() {
     assert_eq!(ask("D:(A;IO;FA;;;WD)", false, 1), None, "only for what is made below");
     let effective = |list: &str| {
         let d = sddl::parse(list, &machine()).unwrap();
-        access::effective(d.dacl.as_deref(), |s| s == world || s == named("BU"))
+        access::effective(d.dacl.as_deref(), |s| s == world || s == named("BU")).unwrap()
     };
     assert_eq!(effective("D:(D;;CC;;;WD)(A;;FA;;;BU)"), 0x1F_01FE);
     assert_eq!((effective("D:(A;;GA;;;WD)"), effective("D:NO_ACCESS_CONTROL")), (0, 0x3FF_FFFF));
+    for refusal in ["OD;;FR;;", "OD;;FR;00000001-0002-0003-0004-000000000005;"] {
+        let list = format!("D:({refusal};WD)(A;;FA;;;WD)");
+        assert_eq!(ask(&list, false, 1), None, "{list}");
+        assert!(!sddl::parse(&list, &machine()).unwrap().is_open(FILES[3]), "{list}");
+    }
     let open = |list: &str| sddl::parse(list, &machine()).unwrap().is_open(FILES[3]);
     assert!(open("D:(A;;FA;;;WD)(A;;FR;;;BU)") && open("D:(A;OICI;GA;;;WD)") && open("D:NO_ACCESS_CONTROL"));
     assert!(!open("D:(A;;FA;;;BA)") && !open("D:(D;;CC;;;BU)(A;;GA;;;WD)") && !open("D:(A;;FR;;;WD)") && !open("D:(A;IO;FA;;;WD)"));

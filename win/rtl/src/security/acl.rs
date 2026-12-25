@@ -14,6 +14,12 @@ pub const AUDIT: u8 = 2;
 pub const ALLOWED_OBJECT: u8 = 5;
 pub const DENIED_OBJECT: u8 = 6;
 pub const AUDIT_OBJECT: u8 = 7;
+/// Entries that ask the program, or are for a kind of object, or both.
+pub const ALLOWED_COMPOUND: u8 = 4;
+pub const ALLOWED_CALLBACK: u8 = 9;
+pub const DENIED_CALLBACK: u8 = 10;
+pub const ALLOWED_CALLBACK_OBJECT: u8 = 11;
+pub const DENIED_CALLBACK_OBJECT: u8 = 12;
 pub const LABEL: u8 = 0x11;
 
 /// ACE flags.
@@ -50,6 +56,15 @@ impl<'a> Ace<'a> {
         self.0[1]
     }
 
+    /// Whether it refuses rights, under whatever condition.
+    pub fn denies(self) -> bool {
+        matches!(self.kind(), DENIED | DENIED_OBJECT | DENIED_CALLBACK | DENIED_CALLBACK_OBJECT)
+    }
+
+    fn is_of_objects(self) -> bool {
+        matches!(self.kind(), ALLOWED_OBJECT..=AUDIT_OBJECT | ALLOWED_CALLBACK_OBJECT | DENIED_CALLBACK_OBJECT)
+    }
+
     pub fn mask(self) -> u32 {
         u32_at(self.0, 4)
     }
@@ -57,7 +72,7 @@ impl<'a> Ace<'a> {
     /// The object types of an entry for objects: its own, and that of the
     /// objects that inherit it.
     pub fn objects(self) -> (Option<&'a [u8]>, Option<&'a [u8]>) {
-        if !matches!(self.kind(), ALLOWED_OBJECT..=AUDIT_OBJECT) || self.0.len() < 12 {
+        if !self.is_of_objects() || self.0.len() < 12 {
             return (None, None);
         }
         let flags = u32_at(self.0, 8);
@@ -68,12 +83,11 @@ impl<'a> Ace<'a> {
 
     /// Whom it is for.
     pub fn sid(self) -> Option<&'a [u8]> {
-        let at = match self.kind() {
-            ALLOWED_OBJECT..=AUDIT_OBJECT => {
-                let flags = u32_at(self.0.get(..12)?, 8);
-                12 + 16 * (flags & 3).count_ones() as usize
-            }
-            _ => 8,
+        let at = if self.is_of_objects() {
+            let flags = u32_at(self.0.get(..12)?, 8);
+            12 + 16 * (flags & 3).count_ones() as usize
+        } else {
+            8
         };
         sid::view(self.0.get(at..)?)
     }
@@ -120,7 +134,8 @@ pub fn view(bytes: &[u8]) -> Option<&[u8]> {
     let acl = bytes.get(..size(header).max(HEADER))?;
     let right = (REVISION..=REVISION_DS).contains(&acl[0]) && size(header) >= HEADER && used(acl).is_some();
     let known = |a: &Ace| matches!(a.kind(), ALLOWED | DENIED | AUDIT | LABEL);
-    (right && aces(acl).filter(known).all(|a| a.sid().is_some())).then_some(acl)
+    let compound = || aces(acl).any(|a| a.kind() == ALLOWED_COMPOUND);
+    (right && !compound() && aces(acl).filter(known).all(|a| a.sid().is_some())).then_some(acl)
 }
 
 /// An empty list as the first bytes of one of `size` bytes.
@@ -129,14 +144,15 @@ pub fn header(size: u16, revision: u8) -> [u8; HEADER] {
     [revision, 0, low, high, 0, 0, 0, 0]
 }
 
-/// A list of just these entries.
-pub fn build<A: AsRef<[u8]>>(entries: &[A]) -> Vec<u8> {
+/// A list of just these entries; None if they are more than a list's size can
+/// say.
+pub fn build<A: AsRef<[u8]>>(entries: &[A]) -> Option<Vec<u8>> {
     let of_objects = entries.iter().any(|a| matches!(a.as_ref()[0], ALLOWED_OBJECT..=AUDIT_OBJECT));
     let size = HEADER + entries.iter().map(|a| a.as_ref().len()).sum::<usize>();
-    let mut acl = Vec::from(header(size as u16, if of_objects { REVISION_DS } else { REVISION }));
+    let mut acl = Vec::from(header(u16::try_from(size).ok()?, if of_objects { REVISION_DS } else { REVISION }));
     acl[4..6].copy_from_slice(&(entries.len() as u16).to_le_bytes());
     entries.iter().for_each(|a| acl.extend_from_slice(a.as_ref()));
-    acl
+    Some(acl)
 }
 
 /// Where entry `index` starts; the number of entries stands for the end.

@@ -66,6 +66,6 @@ impl Descriptor {
         let Some(dacl) = self.dacl.as_deref() else { return true };
         let world = sid::new(1, &[0]);
         let grants = |a: acl::Ace| a.kind() == acl::ALLOWED && a.flags() & acl::INHERIT_ONLY == 0 && a.sid() == Some(&world) && (a.mask() & all == all || a.mask() & GENERIC_ALL != 0);
-        acl::aces(dacl).any(grants) && !acl::aces(dacl).any(|a| a.kind() == acl::DENIED)
+        acl::aces(dacl).any(grants) && !acl::aces(dacl).any(acl::Ace::denies)
     }
 }

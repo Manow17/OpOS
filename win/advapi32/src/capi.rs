@@ -39,6 +39,7 @@ mod nte {
     pub const BAD_HASH_STATE: u32 = 0x8009_000C;
     pub const NO_KEY: u32 = 0x8009_000D;
     pub const BAD_PROV_TYPE: u32 = 0x8009_0014;
+    pub const FAIL: u32 = 0x8009_0020;
     pub const BAD_KEYSET: u32 = 0x8009_0016;
     pub const PROV_TYPE_NOT_DEF: u32 = 0x8009_0017;
     pub const KEYSET_NOT_DEF: u32 = 0x8009_0019;

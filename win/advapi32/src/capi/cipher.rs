@@ -8,7 +8,6 @@
 use super::hash::Hash;
 use super::key::{Key, Material};
 use super::*;
-use alloc::vec::Vec;
 use opos_crypto::aes::{self, BLOCK_LEN, Block};
 use opos_crypto::rc4::Rc4;
 
@@ -87,8 +86,8 @@ impl Cipher {
         Some(Cipher::Aes(Aes { key, mode: CRYPT_MODE_CBC, iv: [0; BLOCK_LEN], before: [0; BLOCK_LEN] }))
     }
 
-    pub fn rc4(key: Vec<u8>) -> Option<Cipher> {
-        let start = Rc4::new(&key)?;
+    pub fn rc4(key: &[u8]) -> Option<Cipher> {
+        let start = Rc4::new(key)?;
         Some(Cipher::Rc4 { now: start.clone(), start })
     }
 

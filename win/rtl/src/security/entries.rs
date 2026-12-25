@@ -58,8 +58,8 @@ fn add(own: &mut Vec<Vec<u8>>, kind: u8, change: &Change) {
     own.insert(if kind == DENIED { 0 } else { refusals }, acl::ace(kind, flags, change.mask, &change.sid));
 }
 
-/// The entries of `old` with the changes.
-pub fn change(old: Option<&[u8]>, changes: &[Change]) -> Vec<u8> {
+/// The entries of `old` with the changes; None if they are too many.
+pub fn change(old: Option<&[u8]>, changes: &[Change]) -> Option<Vec<u8>> {
     let entries = old.map_or_else(Vec::new, |a| acl::aces(a).map(|e| e.0.to_vec()).collect());
     let (inherited, mut own): (Vec<Vec<u8>>, Vec<Vec<u8>>) = entries.into_iter().partition(|e| Ace(e).flags() & INHERITED != 0);
     for c in changes {

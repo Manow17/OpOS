@@ -32,17 +32,20 @@ pub const REVOCATION_UNKNOWN: u32 = 0x40;
 pub const INVALID_CONSTRAINTS: u32 = 0x400;
 pub const UNKNOWN_NAME_CONSTRAINT: u32 = 0x1000;
 pub const PARTIAL: u32 = 0x1_0000;
-const REVOCATION_OFFLINE: u32 = 0x0100_0000;
+const WEAK_SIGNATURE: u32 = 0x10_0000;
+pub const REVOCATION_OFFLINE: u32 = 0x0100_0000;
 pub const NO_ISSUANCE_POLICY: u32 = 0x0200_0000;
 pub const UNKNOWN_CRITICAL: u32 = 0x0800_0000;
 // How an issuer was found, and that it is the right one.
 const EXACT_MATCH: u32 = 1;
 const KEY_MATCH: u32 = 2;
 const NAME_MATCH: u32 = 4;
-const SELF_SIGNED: u32 = 8;
+pub const SELF_SIGNED: u32 = 8;
 const PREFERRED: u32 = 0x100;
+const FROM_EXCLUSIVE_ROOTS: u32 = 0x2000;
 
 /// CERT_CHAIN_REVOCATION_CHECK_*: the last certificate, all, all but the root.
+/// (A root never is: nobody could revoke it.)
 const CHECK_END: u32 = 0x1000_0000;
 const CHECK_ALL: u32 = 0x2000_0000;
 const CHECK_NOT_ROOT: u32 = 0x4000_0000;
@@ -200,7 +203,16 @@ pub struct Para {
     size: u32,
     usage: UsageMatch,
     issuance: UsageMatch,
+    timeout: u32,
+    check_freshness: i32,
+    freshness: u32,
+    resync: *const c_void,
+    /// CERT_STRONG_SIGN_PARA: which keys and hashes are strong enough.
+    strong: *const c_void,
+    strong_flags: u32,
 }
+
+const _: () = assert!(size_of::<Para>() == 96);
 
 /// The size of a CERT_CHAIN_PARA with nothing but the uses.
 const SHORT_PARA: u32 = core::mem::offset_of!(Para, issuance) as u32;
@@ -286,9 +298,16 @@ fn judge(chain: &[(Cert, &[u8])], complete: bool, trusted: bool, wanted: &Reques
         let issuer = if is_root { Some(c) } else { chain.get(i + 1).map(|x| &x.0) };
         if let Some(issuer) = issuer {
             match sign::check_certificate(encoded, &issuer.key) {
+                Ok(()) if sign::is_weak(&issuer.key) => t.error |= WEAK_SIGNATURE | NOT_SIGNATURE_VALID,
                 Ok(()) => t.info |= PREFERRED,
                 Err(_) => t.error |= NOT_SIGNATURE_VALID,
             }
+        }
+        if sign::is_weak(&c.key) {
+            t.error |= WEAK_SIGNATURE | NOT_SIGNATURE_VALID;
+        }
+        if is_root && trusted {
+            t.info |= FROM_EXCLUSIVE_ROOTS;
         }
         if is_root && !trusted {
             t.error |= UNTRUSTED_ROOT;
@@ -323,13 +342,13 @@ fn judge(chain: &[(Cert, &[u8])], complete: bool, trusted: bool, wanted: &Reques
         if wanted.issuance {
             t.error |= NO_ISSUANCE_POLICY;
         }
-        let check = match wanted.flags {
-            f if f & CHECK_ALL != 0 => true,
-            f if f & CHECK_NOT_ROOT != 0 => !is_root,
-            f => f & CHECK_END != 0 && i == 0,
-        };
-        if check {
-            t.error |= REVOCATION_UNKNOWN | REVOCATION_OFFLINE;
+        let check = wanted.flags & (CHECK_ALL | CHECK_NOT_ROOT) != 0 || wanted.flags & CHECK_END != 0 && i == 0;
+        if check && !is_root {
+            t.error |= REVOCATION_UNKNOWN;
+            // It says whom to ask, but nobody does.
+            if [oid::REVOCATION_LISTS, oid::AUTHORITY_ACCESS].iter().any(|o| c.extension(o).is_some()) {
+                t.error |= REVOCATION_OFFLINE;
+            }
         }
         judged.push((t, uses.clone()));
     }
@@ -458,6 +477,11 @@ pub unsafe extern "system" fn CertGetCertificateChain(
         }
         let mut p: Para = core::mem::zeroed();
         (&raw mut p).cast::<u8>().copy_from_nonoverlapping(para.cast(), size_of::<Para>().min(size as usize));
+        // Not looked at here, and leaving that out would say more of the
+        // chain than is known.
+        if !p.strong.is_null() {
+            return done(Err(E_INVALIDARG));
+        }
         let wanted = Request {
             time: if time.is_null() { now() } else { joined(time.read_unaligned()) },
             uses: list(p.usage.uses),

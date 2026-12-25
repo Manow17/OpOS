@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 use opos_crypto::aes::{Aes, BLOCK_LEN, Block};
 use opos_crypto::rsa::PublicKey;
 use opos_rtl::handle::{self, Object};
+use opos_rtl::secret::Secret;
 
 /// BCRYPT_KEY_DATA_BLOB_HEADER's magic number "KDBM" and version, and its
 /// size.
@@ -35,7 +36,7 @@ pub(crate) fn aes_object_length(mode: Mode) -> usize {
 
 #[derive(Clone)]
 pub(crate) struct AesKey {
-    pub(crate) secret: Vec<u8>,
+    pub(crate) secret: Secret,
     pub(crate) cipher: Aes,
     pub(crate) mode: Mode,
     /// Where the next call goes on if it brings no IV.
@@ -98,7 +99,7 @@ fn aes_key(algorithm: usize, mode: Mode, secret: &[u8]) -> Result<KeyObject, i32
     const LONGEST: usize = 32;
     let secret = &secret[..secret.len().min(LONGEST)];
     let cipher = Aes::new(secret).ok_or(INVALID_PARAMETER)?;
-    let aes = AesKey { secret: secret.to_vec(), cipher, mode, iv: [0; BLOCK_LEN] };
+    let aes = AesKey { secret: secret.to_vec().into(), cipher, mode, iv: [0; BLOCK_LEN] };
     Ok(KeyObject { provider_handle: algorithm, material: Material::Aes(aes) })
 }
 

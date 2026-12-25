@@ -238,7 +238,7 @@ fn list<'a>(mut text: &'a str, machine: &[u8]) -> Result<(u16, Option<Vec<u8>>, 
         entries.push(entry(ace, machine)?);
         text = rest;
     }
-    Ok((control, Some(acl::build(&entries)), text))
+    Ok((control, Some(acl::build(&entries).ok_or(ERROR_INVALID_ACL)?), text))
 }
 
 /// Splits the SID off the start: up to the next `X:`.

@@ -13,17 +13,17 @@ const ERROR_NOACCESS: u32 = 998;
 
 /// `SystemFunction036`, better known as `RtlGenRandom`: fills the buffer
 /// with random bytes from the kernel's ChaCha20 generator (the C runtime's
-/// `rand_s` asks for it). Returns TRUE.
+/// `rand_s` asks for it). FALSE if there are none.
 ///
 /// # Safety
 /// `buffer` has `length` writable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn SystemFunction036(buffer: *mut u8, length: u32) -> u8 {
-    if !buffer.is_null() {
-        // SAFETY: the caller's buffer.
-        opos_dllrt::gen_random(unsafe { core::slice::from_raw_parts_mut(buffer, length as usize) });
+    if buffer.is_null() {
+        return u8::from(length == 0);
     }
-    1
+    // SAFETY: the caller's buffer.
+    opos_dllrt::gen_random(unsafe { core::slice::from_raw_parts_mut(buffer, length as usize) }).is_ok().into()
 }
 
 /// A LUID: the high half is the process, the low half counts.

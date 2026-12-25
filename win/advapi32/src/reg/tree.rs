@@ -2,28 +2,42 @@
 
 use super::*;
 
-/// Copies the values and subkeys of `from` to `to`.
-fn copy(from: usize, to: usize) -> Result<(), u32> {
-    let mut index = 0;
-    while let Some((name, kind, data)) = more(enum_value(from, index))? {
-        let e = set_value(to, &name, kind, data.as_ptr(), data.len() as u32);
-        if e != ERROR_SUCCESS {
-            return Err(e);
+/// A key's values and subkeys.
+struct Tree {
+    /// Name, type and data.
+    values: Vec<(Vec<u16>, u32, Vec<u8>)>,
+    /// Name, class and what is in it.
+    keys: Vec<(Vec<u16>, Vec<u16>, Tree)>,
+}
+
+impl Tree {
+    /// All of it is read before anything is written: the target may lie in
+    /// the source, whose copy would else have no end.
+    fn read(from: usize) -> Result<Tree, u32> {
+        let mut tree = Tree { values: Vec::new(), keys: Vec::new() };
+        while let Some(value) = more(enum_value(from, tree.values.len() as u32))? {
+            tree.values.push(value);
         }
-        index += 1;
+        while let Some((name, class, _)) = more(enum_key(from, tree.keys.len() as u32))? {
+            let sub = Tree::read(Sub::open(from, &name, KEY_READ)?.handle)?;
+            tree.keys.push((name, class, sub));
+        }
+        Ok(tree)
     }
-    // The names first: `to` may lie below `from`, which would never end.
-    let mut names = Vec::new();
-    while let Some((name, class, _)) = more(enum_key(from, names.len() as u32))? {
-        names.push((name, class));
+
+    fn write(&self, to: usize) -> Result<(), u32> {
+        for (name, kind, data) in &self.values {
+            let e = set_value(to, name, *kind, data.as_ptr(), data.len() as u32);
+            if e != ERROR_SUCCESS {
+                return Err(e);
+            }
+        }
+        for (name, class, sub) in &self.keys {
+            let (handle, _) = nt_create(to, name, class, 0, KEY_ALL_ACCESS, false).map_err(err)?;
+            sub.write(Sub { handle, owned: true }.handle)?;
+        }
+        Ok(())
     }
-    for (name, class) in names {
-        let source = Sub::open(from, &name, KEY_READ)?;
-        let (handle, _) = nt_create(to, &name, &class, 0, KEY_ALL_ACCESS, false).map_err(err)?;
-        let target = Sub { handle, owned: true };
-        copy(source.handle, target.handle)?;
-    }
-    Ok(())
 }
 
 /// An item of an enumeration, or None after the last.
@@ -37,7 +51,7 @@ fn more<T>(item: Result<T, u32>) -> Result<Option<T>, u32> {
 fn copy_tree(h: Hkey, sub: &[u16], to: Hkey) -> u32 {
     let run = || {
         let source = Sub::open(h, sub, KEY_READ)?;
-        copy(source.handle, real(to)?)
+        Tree::read(source.handle)?.write(real(to)?)
     };
     run().err().unwrap_or(ERROR_SUCCESS)
 }

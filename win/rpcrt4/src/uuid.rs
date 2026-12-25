@@ -85,8 +85,7 @@ unsafe fn done(status: *mut i32) {
 /// `uuid` is writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn UuidCreate(uuid: *mut Guid) -> i32 {
-    let mut b = [0; 16];
-    opos_dllrt::gen_random(&mut b);
+    let mut b: [u8; 16] = opos_dllrt::random();
     b[6] = b[6] & 0x0F | 0x40;
     b[8] = b[8] & 0x3F | 0x80;
     // SAFETY: the caller's pointer.
@@ -121,8 +120,7 @@ pub unsafe extern "system" fn UuidCreateSequential(uuid: *mut Guid) -> i32 {
     let time = (now + FROM_1582).max(clock.last + 1);
     clock.last = time;
     let tail = *clock.tail.get_or_insert_with(|| {
-        let mut tail = [0; 8];
-        opos_dllrt::gen_random(&mut tail);
+        let mut tail: [u8; 8] = opos_dllrt::random();
         tail[0] = tail[0] & 0x3F | 0x80;
         // The bit that no card's address has.
         tail[2] |= 1;

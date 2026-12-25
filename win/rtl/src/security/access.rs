@@ -2,9 +2,12 @@
 //! the rights no entry before it granted, and what nobody grants is refused.
 //!
 //! Measured on Windows: the general rights (GENERIC_READ ...) in a list
-//! are bits like all others, `AccessCheck` does not translate them.
+//! are bits like all others, `AccessCheck` does not translate them. Entries
+//! that refuse count whatever their kind, also those for one kind of object
+//! and those that would ask the program; of the ones that allow, only the
+//! plain ones and those for every kind of object.
 
-use super::acl::{self, ALLOWED, DENIED, INHERIT_ONLY};
+use super::acl::{self, ALLOWED, ALLOWED_OBJECT, Ace, INHERIT_ONLY};
 
 pub const READ_CONTROL: u32 = 0x0002_0000;
 pub const WRITE_DAC: u32 = 0x0004_0000;
@@ -24,15 +27,21 @@ pub fn map(mask: u32, mapping: &Mapping) -> u32 {
     GENERIC.iter().zip(mapping).fold(mask, |m, (g, to)| if m & g != 0 { m & !g | to } else { m })
 }
 
-/// The rights in `asked` that the list gives to someone with these SIDs.
-fn granted(dacl: &[u8], asked: u32, has: impl Fn(&[u8]) -> bool) -> u32 {
+/// Whether an entry allows something without asking further.
+fn allows(ace: Ace) -> bool {
+    ace.kind() == ALLOWED || ace.kind() == ALLOWED_OBJECT && ace.objects().0.is_none()
+}
+
+/// The rights in `asked` that the list gives to someone with these SIDs. A
+/// refusal whose SID cannot be read is for everybody.
+fn granted<'a>(aces: impl Iterator<Item = Ace<'a>>, asked: u32, has: impl Fn(&[u8]) -> bool) -> u32 {
     let (mut granted, mut refused) = (0, 0);
-    for ace in acl::aces(dacl).filter(|a| a.flags() & INHERIT_ONLY == 0) {
+    for ace in aces.filter(|a| a.flags() & INHERIT_ONLY == 0) {
         let mask = ace.mask() & asked;
-        match ace.kind() {
-            ALLOWED if ace.sid().is_some_and(&has) => granted |= mask & !refused,
-            DENIED if ace.sid().is_some_and(&has) => refused |= mask & !granted,
-            _ => {}
+        if ace.denies() && ace.sid().is_none_or(&has) {
+            refused |= mask & !granted;
+        } else if allows(ace) && ace.sid().is_some_and(&has) {
+            granted |= mask & !refused;
         }
     }
     granted
@@ -47,14 +56,18 @@ pub fn check(dacl: Option<&[u8]>, owner: bool, asked: u32, all: u32, has: impl F
     let asked = asked & !MAXIMUM_ALLOWED;
     let range = if most { !MAXIMUM_ALLOWED } else { asked };
     let given = match dacl {
-        Some(dacl) => granted(dacl, range, has) | owners & range,
+        Some(dacl) => granted(acl::aces(dacl), range, has) | owners & range,
         None => all | asked,
     };
     let result = if most { given } else { given & asked };
     (result & asked == asked && result != 0).then_some(result)
 }
 
-/// `GetEffectiveRightsFromAcl`: every right the list gives.
-pub fn effective(dacl: Option<&[u8]>, has: impl Fn(&[u8]) -> bool) -> u32 {
-    dacl.map_or(EFFECTIVE, |d| granted(d, EFFECTIVE, has))
+/// `GetEffectiveRightsFromAcl`: every right the list gives. It knows no entries
+/// newer than those for objects: None for a list with one. What is for one kind
+/// of object it leaves out, refusals too.
+pub fn effective(dacl: Option<&[u8]>, has: impl Fn(&[u8]) -> bool) -> Option<u32> {
+    let Some(dacl) = dacl else { return Some(EFFECTIVE) };
+    let known = |a: Ace| matches!(a.kind(), ALLOWED..=acl::AUDIT | ALLOWED_OBJECT..=acl::AUDIT_OBJECT);
+    acl::aces(dacl).all(known).then(|| granted(acl::aces(dacl).filter(|a| a.objects().0.is_none()), EFFECTIVE, has))
 }

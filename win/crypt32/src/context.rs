@@ -13,12 +13,13 @@
 use crate::layout::{self, CertInfo};
 use crate::out;
 use crate::sys::*;
-use crate::x509::Cert;
+use crate::x509::{Cert, wrong};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ptr::null_mut;
+use opos_crypto::der::{Reader, SEQUENCE};
 
 /// CERT_CONTEXT.
 #[repr(C)]
@@ -73,7 +74,9 @@ pub struct Store {
 }
 
 impl Shared {
+    /// What stands behind the certificate is no part of it (crtrust.c).
     fn new(encoded: &[u8]) -> Result<Arc<Shared>, u32> {
+        let encoded = Reader::new(encoded).read(SEQUENCE).map_err(wrong)?.raw;
         let info = out::owned(|out| layout::cert(out, encoded))?;
         Ok(Arc::new(Shared { encoded: encoded.into(), info, properties: UnsafeCell::new(Vec::new()) }))
     }

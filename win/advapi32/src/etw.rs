@@ -150,10 +150,7 @@ pub unsafe extern "system" fn EventActivityIdControl(control: u32, id: *mut Guid
     if id.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let mut new = [0; 16];
-    if matches!(control, 3 | 5) {
-        opos_dllrt::gen_random(&mut new);
-    }
+    let new = if matches!(control, 3 | 5) { opos_dllrt::random() } else { [0; 16] };
     // SAFETY: the bytes of a GUID.
     let new: Guid = unsafe { core::mem::transmute(new) };
     // SAFETY: the caller's GUID, and this thread's TEB.

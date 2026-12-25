@@ -117,7 +117,7 @@ unsafe fn set_entries(count: u32, entries: *const Entry, old: *const u8, new: *m
         *new = match list {
             None if changes.is_empty() => core::ptr::null_mut(),
             Some(old) if changes.is_empty() => given(old)?,
-            _ => given(&change(list, &changes))?,
+            _ => given(&change(list, &changes).ok_or(ERROR_INVALID_PARAMETER)?)?,
         };
     }
     Ok(())
@@ -161,7 +161,7 @@ unsafe fn effective(acl: *const u8, trustee: *const Trustee, mask: *mut u32, rea
         }
         let is_user = who == accounts::user();
         let world = opos_rtl::security::sid::new(1, &[0]);
-        *mask = access::effective(list, |s| s == who || s == world || is_user && accounts::is_member(s));
+        *mask = access::effective(list, |s| s == who || s == world || is_user && accounts::is_member(s)).ok_or(ERROR_INVALID_ACL)?;
     }
     Ok(())
 }
@@ -278,7 +278,7 @@ pub unsafe extern "system" fn BuildSecurityDescriptorW(
             }
             let changes = changes(count, entries, wide)?;
             if !changes.is_empty() {
-                d.dacl = Some(change(d.dacl.as_deref(), &changes));
+                d.dacl = Some(change(d.dacl.as_deref(), &changes).ok_or(ERROR_INVALID_PARAMETER)?);
                 d.control |= DACL_PRESENT;
             }
             let bytes = d.to_bytes();

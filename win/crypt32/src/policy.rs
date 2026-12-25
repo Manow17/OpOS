@@ -1,7 +1,10 @@
 //! What a chain is good for: CertVerifyCertificateChainPolicy.
 //!
-//! Measured on Windows 11 (crchain.c): the first of the errors in the order
-//! of [`ERRORS`] is told with its place; the name of a server comes last.
+//! Measured on Windows 11 (crchain.c, crtrust.c): the first of the errors in
+//! the order of [`ERRORS`] is told with its place; for SSL the name of a server
+//! and then unknown revocation come last, and it is the uses of the server's own
+//! certificate that count: what those above it allow is told by the chain, to a
+//! program that asks it for a use.
 
 use crate::chain::*;
 use crate::name;
@@ -23,6 +26,8 @@ const CERT_E_CHAINING: u32 = 0x800B_010A;
 const CERT_E_CN_NO_MATCH: u32 = 0x800B_010F;
 const CERT_E_WRONG_USAGE: u32 = 0x800B_0110;
 const TRUST_E_BASIC_CONSTRAINTS: u32 = 0x8009_6019;
+const CRYPT_E_NO_REVOCATION_CHECK: u32 = 0x8009_2012;
+const CRYPT_E_REVOCATION_OFFLINE: u32 = 0x8009_2013;
 
 // CERT_CHAIN_POLICY_*: what may be wrong.
 const ANY_TIME: u32 = 1;
@@ -30,7 +35,11 @@ const ANY_CONSTRAINTS: u32 = 8;
 const ANY_ROOT: u32 = 0x10;
 const ANY_USAGE: u32 = 0x20;
 const ANY_POLICY: u32 = 0x80;
-const ANY_REVOCATION: u32 = 0x100 | 0x400 | 0x800;
+/// Revocation that is not known: of the first certificate, of those between,
+/// of the root.
+const ANY_END_REVOCATION: u32 = 0x100;
+const ANY_CA_REVOCATION: u32 = 0x400;
+const ANY_ROOT_REVOCATION: u32 = 0x800;
 const ANY_CRITICAL: u32 = 0x2000;
 
 /// A status of a chain, the error it is, and the flag that forgives it.
@@ -44,7 +53,7 @@ const ERRORS: [(u32, u32, u32); 10] = [
     (NOT_TIME_VALID, 0x800B_0101, ANY_TIME),
     (NOT_FOR_USAGE, CERT_E_WRONG_USAGE, ANY_USAGE),
     (NO_ISSUANCE_POLICY, 0x800B_0113, ANY_POLICY),
-    (REVOCATION_UNKNOWN, 0x8009_2013, ANY_REVOCATION),
+    (REVOCATION_UNKNOWN, CRYPT_E_REVOCATION_OFFLINE, 0),
 ];
 
 /// CERT_CHAIN_POLICY_PARA.
@@ -111,9 +120,29 @@ fn is_for(cert: &Cert, usage: &[u8]) -> bool {
 /// An error and the element it is at: -1 for the chain as a whole.
 type Verdict = Result<(), (u32, i32)>;
 
+/// The first certificate whose revocation is not known and need be.
+fn unknown_revocation(chain: &[&ChainElement], flags: u32) -> Verdict {
+    for (i, trust) in chain.iter().map(|e| e.trust).enumerate() {
+        let flag = match i {
+            0 => ANY_END_REVOCATION,
+            _ if trust.info & SELF_SIGNED != 0 => ANY_ROOT_REVOCATION,
+            _ => ANY_CA_REVOCATION,
+        };
+        if trust.error & REVOCATION_UNKNOWN != 0 && flags & flag == 0 {
+            let offline = trust.error & REVOCATION_OFFLINE != 0;
+            return Err((if offline { CRYPT_E_REVOCATION_OFFLINE } else { CRYPT_E_NO_REVOCATION_CHECK }, i as i32));
+        }
+    }
+    Ok(())
+}
+
 fn base(chain: &[&ChainElement], whole: u32, flags: u32) -> Verdict {
     for (status, error, forgiven) in ERRORS {
         if whole & status == 0 || flags & forgiven != 0 {
+            continue;
+        }
+        if status == REVOCATION_UNKNOWN {
+            unknown_revocation(chain, flags)?;
             continue;
         }
         let at = chain.iter().position(|e| e.trust.error & status != 0);
@@ -124,12 +153,12 @@ fn base(chain: &[&ChainElement], whole: u32, flags: u32) -> Verdict {
 
 fn ssl(chain: &[&ChainElement], cert: &Cert, whole: u32, mut flags: u32, para: Option<SslPara>) -> Verdict {
     let checks = para.map_or(0, |p| p.checks);
-    for (check, flag) in [(0x80, ANY_REVOCATION), (0x100, ANY_ROOT), (0x200, ANY_USAGE), (0x2000, ANY_TIME)] {
+    for (check, flag) in [(0x100, ANY_ROOT), (0x200, ANY_USAGE), (0x2000, ANY_TIME)] {
         if checks & check != 0 {
             flags |= flag;
         }
     }
-    base(chain, whole, flags).map_err(|(e, at)| (if e == CERT_E_CHAINING { CERT_E_UNTRUSTED_ROOT } else { e }, at))?;
+    base(chain, whole & !REVOCATION_UNKNOWN, flags).map_err(|(e, at)| (if e == CERT_E_CHAINING { CERT_E_UNTRUSTED_ROOT } else { e }, at))?;
     let usage = match para {
         Some(SslPara { kind: 1, .. }) => oid::CLIENT,
         _ => oid::SERVER,
@@ -142,7 +171,9 @@ fn ssl(chain: &[&ChainElement], cert: &Cert, whole: u32, mut flags: u32, para: O
     if !host.is_empty() && checks & 0x1000 == 0 && !names_host(cert, host) {
         return Err((CERT_E_CN_NO_MATCH, 0));
     }
-    Ok(())
+    // Here the first one's flag stands for all; SECURITY_FLAG_IGNORE_REVOCATION
+    // does nothing (crtrust.c).
+    if flags & ANY_END_REVOCATION != 0 { Ok(()) } else { unknown_revocation(chain, flags) }
 }
 
 /// # Safety

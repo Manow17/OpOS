@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 use opos_crypto::hash::{self, Algorithm};
 use opos_crypto::rsa::PublicKey;
 use opos_rtl::handle::{self, Object};
+use opos_rtl::secret::Secret;
 
 /// Flags for making keys.
 const CRYPT_EXPORTABLE: u32 = 0x001;
@@ -44,9 +45,9 @@ pub struct Rsa {
 
 #[derive(Clone)]
 pub enum Material {
-    Symmetric { secret: Vec<u8>, cipher: Cipher },
+    Symmetric { secret: Secret, cipher: Cipher },
     /// Bytes for an HMAC, which RC2 keys are brought for; there is no RC2.
-    ForHmac(Vec<u8>),
+    ForHmac(Secret),
     Rsa(Rsa),
 }
 
@@ -78,12 +79,11 @@ impl Key {
     }
 
     /// A key of `secret`, whose length the caller has checked.
-    fn symmetric(id: u32, secret: Vec<u8>, flags: u32) -> Result<Key, u32> {
+    fn symmetric(id: u32, secret: Secret, flags: u32) -> Result<Key, u32> {
         let salted = id == alg::RC4 && secret.len() == RC4_40 && flags & (CRYPT_NO_SALT | CRYPT_CREATE_SALT) == 0;
         let salt = if salted { SALT_LEN } else { 0 };
-        let mut whole = secret.clone();
-        whole.resize(secret.len() + salt, 0);
-        let cipher = if id == alg::RC4 { Cipher::rc4(whole) } else { Cipher::aes(&whole) };
+        let whole = Secret::from([&secret[..], &[0; SALT_LEN][..salt]].concat());
+        let cipher = if id == alg::RC4 { Cipher::rc4(&whole) } else { Cipher::aes(&whole) };
         let material = Material::Symmetric { secret, cipher: cipher.ok_or(nte::BAD_LEN)? };
         Ok(Key { id, exportable: flags & CRYPT_EXPORTABLE != 0, salt, material })
     }
@@ -140,8 +140,8 @@ pub unsafe extern "system" fn CryptGenKey(context: usize, id: u32, flags: u32, o
     let generate = || {
         let context = Context::get(context)?;
         require(!out.is_null(), ERROR_INVALID_PARAMETER)?;
-        let mut secret = vec![0; new_len(context, id, flags)?];
-        opos_dllrt::gen_random(&mut secret);
+        let mut secret = Secret::from(vec![0; new_len(context, id, flags)?]);
+        opos_dllrt::gen_random(&mut secret).map_err(|_| nte::FAIL)?;
         // SAFETY: checked above.
         unsafe { open(Key::symmetric(id, secret, flags)?, out) }
     };
@@ -150,16 +150,16 @@ pub unsafe extern "system" fn CryptGenKey(context: usize, id: u32, flags: u32, o
 
 /// The first bytes of a hash's value, or of what is made of it if that is
 /// too short or, for AES, weak.
-fn derived(function: Algorithm, value: &[u8], len: usize, for_aes: bool) -> Vec<u8> {
+fn derived(function: Algorithm, value: &[u8], len: usize, for_aes: bool) -> Secret {
     const BLOCK: usize = 64;
     let is_old = matches!(function, Algorithm::Md5 | Algorithm::Sha1);
-    let mut secret = value.to_vec();
+    let mut secret = Secret::from(value.to_vec());
     if for_aes && is_old {
         let part = |pad: u8| {
             let block: [u8; BLOCK] = core::array::from_fn(|i| pad ^ value.get(i).copied().unwrap_or(0));
             hash::hash(function, &block).as_bytes().to_vec()
         };
-        secret = [part(0x36), part(0x5C)].concat();
+        secret = [part(0x36), part(0x5C)].concat().into();
     }
     secret.truncate(len);
     secret
@@ -175,7 +175,7 @@ pub unsafe extern "system" fn CryptDeriveKey(context: usize, id: u32, base: usiz
         require(!out.is_null(), ERROR_INVALID_PARAMETER)?;
         let len = new_len(context, id, flags)?;
         let function = base.function().ok_or(nte::BAD_ALGID)?;
-        let secret = derived(function, &base.finish()?, len, aes_len(id).is_some());
+        let secret = derived(function, &Secret::from(base.finish()?), len, aes_len(id).is_some());
         // A hash can be shorter than the key.
         require(secret.len() == len, nte::BAD_LEN)?;
         // SAFETY: checked above.
@@ -220,7 +220,7 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
 fn import_plain(context: &Context, id: u32, blob: &[u8], flags: u32) -> Result<Key, u32> {
     require(blob.len() >= PLAIN_HEADER, ERROR_INVALID_PARAMETER)?;
     let len = u32_at(blob, HEADER) as usize;
-    let secret = blob[PLAIN_HEADER..].get(..len).ok_or(nte::BAD_DATA)?.to_vec();
+    let secret: Secret = blob[PLAIN_HEADER..].get(..len).ok_or(nte::BAD_DATA)?.to_vec().into();
     match aes_len(id) {
         Some(right) if context.has_aes() => {
             require(len == right, nte::BAD_LEN)?;

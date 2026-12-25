@@ -3,7 +3,9 @@
 //! one of another kind is an error, as on Windows. (A made-up address is
 //! followed, as there too, but for ones that can be no block's.)
 
+use crate::secret::wipe;
 use alloc::boxed::Box;
+use core::mem::MaybeUninit;
 
 /// What can be behind a handle.
 pub trait Object {
@@ -41,14 +43,17 @@ pub fn get<'a, T: Object>(handle: usize) -> Option<&'a mut T> {
     block(handle).map(|b| unsafe { &mut (*b).object })
 }
 
-/// Closes a handle; false if it is none of this kind.
+/// Closes a handle; false if it is none of this kind. Its memory is wiped, for
+/// what the object kept in itself may be a key.
 pub fn close<T: Object>(handle: usize) -> bool {
     let Some(block) = block::<T>(handle) else { return false };
-    // SAFETY: an open block, which came from `open`. The store is volatile
-    // so that it stays although the block is freed.
+    // SAFETY: an open block, which came from `open`. Nothing uses the object
+    // between its end and that of its memory.
     unsafe {
         (&raw mut (*block).mark).write_volatile(0);
-        drop(Box::from_raw(block));
+        (&raw mut (*block).object).drop_in_place();
+        wipe(block, 1);
+        drop(Box::from_raw(block.cast::<MaybeUninit<Block<T>>>()));
     }
     true
 }

@@ -65,12 +65,22 @@ pub unsafe fn syscall4(number: u32, a: usize, b: usize, c: usize, d: usize) -> i
 }
 
 /// Fills `buf` with bytes from the kernel's ChaCha20 generator
-/// (`OpGenRandom`), the source of `RtlGenRandom` and `rand_s`.
-pub fn gen_random(buf: &mut [u8]) {
-    for chunk in buf.chunks_mut(1 << 30) {
-        // SAFETY: a writable buffer of that length.
-        unsafe { syscall4(sys::OP_GEN_RANDOM, chunk.as_mut_ptr() as usize, chunk.len(), 0, 0) };
-    }
+/// (`OpGenRandom`), the source of `RtlGenRandom` and `rand_s`. An error, the
+/// kernel's status, means that they are not all random: that must not pass
+/// for success. (The buffer is a program's, which may be no memory at all.)
+pub fn gen_random(buf: &mut [u8]) -> Result<(), i32> {
+    buf.chunks_mut(1 << 30).try_for_each(|chunk| {
+        // SAFETY: the kernel checks the buffer.
+        let status = unsafe { syscall4(sys::OP_GEN_RANDOM, chunk.as_mut_ptr() as usize, chunk.len(), 0, 0) };
+        if status < 0 { Err(status) } else { Ok(()) }
+    })
+}
+
+/// `N` random bytes.
+pub fn random<const N: usize>() -> [u8; N] {
+    let mut b = [0; N];
+    gen_random(&mut b).expect("random bytes for memory of its own");
+    b
 }
 
 /// Writes text to the kernel log (one line per `\n`).

@@ -166,8 +166,7 @@ pub unsafe extern "system" fn CryptGenRandom(context: usize, size: u32, out: *mu
         Context::get(context)?;
         require(!out.is_null(), ERROR_INVALID_PARAMETER)?;
         // SAFETY: the caller's buffer.
-        opos_dllrt::gen_random(unsafe { core::slice::from_raw_parts_mut(out, size as usize) });
-        Ok(())
+        opos_dllrt::gen_random(unsafe { core::slice::from_raw_parts_mut(out, size as usize) }).map_err(|_| nte::FAIL)
     };
     done(fill())
 }

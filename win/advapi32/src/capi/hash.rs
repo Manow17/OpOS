@@ -6,6 +6,7 @@ use super::*;
 use alloc::vec::Vec;
 use opos_crypto::hash::{Algorithm, Hash as Computation, Hmac};
 use opos_rtl::handle::{self, Object};
+use opos_rtl::secret::Secret;
 
 /// CryptGetHashParam's and CryptSetHashParam's parameters.
 const HP_ALGID: u32 = 1;
@@ -24,7 +25,7 @@ enum State {
     Plain(Computation),
     Keyed(Hmac),
     /// An HMAC whose hash function is not chosen yet.
-    Chosen { key: Vec<u8> },
+    Chosen { key: Secret },
     /// SSL3 SHAMD5, whose value the program will set.
     Awaited,
     Value(Vec<u8>),
@@ -100,7 +101,7 @@ pub unsafe extern "system" fn CryptCreateHash(context: usize, id: u32, key: usiz
         require(flags == 0, nte::BAD_FLAGS)?;
         let hash = match (id, function(id, context.has_aes())) {
             (alg::HMAC, _) => {
-                let key = Key::get(key).map_err(|_| nte::BAD_KEY)?.secret().ok_or(nte::BAD_KEY)?.to_vec();
+                let key = Key::get(key).map_err(|_| nte::BAD_KEY)?.secret().ok_or(nte::BAD_KEY)?.to_vec().into();
                 Hash { id, function: None, length: 0, state: State::Chosen { key } }
             }
             (alg::SSL3_SHAMD5, _) => Hash { id, function: None, length: SHAMD5_LEN, state: State::Awaited },

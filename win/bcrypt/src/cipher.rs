@@ -15,9 +15,9 @@ use crate::key::{AesKey, KeyObject, Material};
 use crate::provider::Mode;
 use crate::status::*;
 use crate::{code, input, require};
-use alloc::vec::Vec;
 use opos_crypto::aes::{self, BLOCK_LEN, Block};
 use opos_crypto::gcm;
+use opos_rtl::secret::Secret;
 
 /// `BCRYPT_BLOCK_PADDING`. Windows ignores other flags here.
 const BLOCK_PADDING: u32 = 1;
@@ -176,7 +176,7 @@ impl<'a> Call<'a> {
                 }
                 self.check_room(length)?;
                 let (nonce, associated, tag) = info.parts()?;
-                let mut data = self.text.to_vec();
+                let mut data = Secret::from(self.text.to_vec());
                 let right = gcm::encrypt(&self.key.cipher, nonce, associated, &mut data);
                 tag.copy_from_slice(&right[..tag.len()]);
                 self.store(&data);
@@ -190,8 +190,7 @@ impl<'a> Call<'a> {
             }
             self.check_room(length + added)?;
             let mut iv = self.start()?;
-            let mut data = self.text.to_vec();
-            data.resize(length + added, added as u8);
+            let mut data = Secret::from([self.text, &[added as u8; BLOCK_LEN][..added]].concat());
             let cipher = &self.key.cipher;
             match self.key.mode {
                 Mode::Ecb => cipher.encrypt(data.as_chunks_mut().0),
@@ -219,7 +218,7 @@ impl<'a> Call<'a> {
                 }
                 self.check_room(length)?;
                 let (nonce, associated, tag) = info.parts()?;
-                let mut data = self.text.to_vec();
+                let mut data = Secret::from(self.text.to_vec());
                 if !gcm::decrypt(&self.key.cipher, nonce, associated, &mut data, tag) {
                     return Err(AUTH_TAG_MISMATCH);
                 }
@@ -233,7 +232,7 @@ impl<'a> Call<'a> {
                 return Ok(());
             }
             let mut iv = self.start()?;
-            let mut data: Vec<u8> = self.text.to_vec();
+            let mut data = Secret::from(self.text.to_vec());
             let cipher = &self.key.cipher;
             match self.key.mode {
                 Mode::Ecb => cipher.decrypt(data.as_chunks_mut().0),
