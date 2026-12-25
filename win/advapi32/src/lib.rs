@@ -1,52 +1,72 @@
-//! OpOS's advapi32.dll: the registry API ([`reg`]), on ntdll's `Nt*Key`
-//! services.
+//! OpOS's advapi32.dll.
+//!
+//! | Module | What |
+//! |---|---|
+//! | [`reg`] | the registry, on ntdll's `Nt*Key` services |
+//! | [`user`] | the user's name |
+//! | [`security`] | SIDs, access control lists, security descriptors |
+//! | [`token`] | who a program runs as, privileges |
+//! | [`capi`] | CryptoAPI: hashes, HMAC, AES, RC4, RSA signatures checked |
+//! | [`services`] | the service control manager |
+//! | [`eventlog`] | the event log |
+//! | [`etw`], [`sessions`] | Event Tracing for Windows: writing, listening |
+//! | [`credentials`] | the credential manager |
+//! | [`textguess`] | `IsTextUnicode` |
+//! | [`system`] | random bytes, identifiers, error codes |
 
 #![no_std]
 
 extern crate alloc;
 
-use opos_dllmem as _;
-use opos_dllrt as _;
-
+mod capi;
+mod credentials;
+mod etw;
+mod eventlog;
 mod nt;
 pub mod reg;
-
-/// The heap that advapi32's own Rust code allocates from (the process heap).
-struct ProcessHeap;
-
-// SAFETY: blocks come from the process heap, which is thread-safe; at most
-// 16-byte alignment is requested by this crate.
-unsafe impl core::alloc::GlobalAlloc for ProcessHeap {
-    unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
-        // SAFETY: plain heap calls.
-        unsafe { nt::RtlAllocateHeap(nt::process_heap(), 0, l.size()) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, _l: core::alloc::Layout) {
-        // SAFETY: a block from `alloc`.
-        unsafe { nt::RtlFreeHeap(nt::process_heap(), 0, p) };
-    }
-}
+mod security;
+mod services;
+mod sessions;
+mod system;
+mod text;
+mod textguess;
+mod token;
+mod user;
 
 #[global_allocator]
-static ALLOC: ProcessHeap = ProcessHeap;
+static ALLOC: opos_dllmem::ProcessHeap = opos_dllmem::ProcessHeap;
+
+opos_dllmem::no_unwinding!();
 
 /// The DLL entry point.
 #[unsafe(no_mangle)]
-pub extern "system" fn DllMain(_module: usize, _reason: u32, _reserved: usize) -> i32 {
-    1
+pub extern "system" fn DllMain(_module: usize, reason: u32, _reserved: usize) -> i32 {
+    const PROCESS_ATTACH: u32 = 1;
+    const THREAD_DETACH: u32 = 3;
+    let ready = match reason {
+        PROCESS_ATTACH => token::start(),
+        THREAD_DETACH => token::end_thread(),
+        _ => true,
+    };
+    ready.into()
 }
 
-/// `SystemFunction036`, better known as `RtlGenRandom`: fills the buffer
-/// with random bytes from the kernel's ChaCha20 generator (the C runtime's
-/// `rand_s` asks for it). Returns TRUE.
-///
-/// # Safety
-/// `buffer` has `length` writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn SystemFunction036(buffer: *mut u8, length: u32) -> u8 {
-    if !buffer.is_null() {
-        // SAFETY: the caller's buffer.
-        opos_dllrt::gen_random(unsafe { core::slice::from_raw_parts_mut(buffer, length as usize) });
-    }
-    1
+/// Leaves an error for `GetLastError`; the result is FALSE.
+fn fail(error: u32) -> i32 {
+    // SAFETY: plain call.
+    unsafe { nt::SetLastError(error) };
+    0
+}
+
+/// Whether a server's name (`\\name`, or none) is this computer's. No other
+/// can be reached.
+fn server_is_here(name: &[u16]) -> bool {
+    let mut here = [0u16; 16];
+    let mut size = here.len() as u32;
+    // SAFETY: the buffer is as long as stated.
+    let known = unsafe { nt::GetComputerNameW(here.as_mut_ptr(), &mut size) } != 0;
+    let bare = name.strip_prefix(&[u16::from(b'\\'); 2]).unwrap_or(name);
+    let upper = |c: &u16| u8::try_from(*c).map_or(*c, |c| c.to_ascii_uppercase().into());
+    let same = |other: &[u16]| bare.iter().map(upper).eq(other.iter().map(upper));
+    bare.is_empty() || bare == [u16::from(b'.')] || (known && same(&here[..size as usize]))
 }
