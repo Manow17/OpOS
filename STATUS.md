@@ -2159,8 +2159,7 @@ simulator too.
   program's own cursor is not shown; no `PrintDlg` printing, enhanced metafiles,
   minidumps or lists of devices; `comctl32` has no controls; tokens live in
   `advapi32`, so ntdll's calls for them are missing; threads' affinity is kept
-  and not followed; a TCP connect to a closed port of the same machine can
-  choose that port itself and connect to itself (1 in 16,384).
+  and not followed.
 * **The ground** (piece 7): the tables of DXGI and Direct3D 9 to 12, checked
   against the SDK's headers. The Direct3D DLLs refuse until their pieces are in.
 

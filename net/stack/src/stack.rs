@@ -2974,7 +2974,8 @@ impl Stack {
         };
         let port = match bound {
             Some(l) => l.port,
-            None => self.ephemeral(|s, p| !s.tcp_ports.contains_key(&p))?,
+            // (Not the port it goes to at the same address: it would reach itself.)
+            None => self.ephemeral(|s, p| !s.tcp_ports.contains_key(&p) && (src != remote.addr || p != remote.port))?,
         };
         let local = SockAddr { addr: src, port };
         if self.tcp_conns.contains_key(&(local, remote)) {

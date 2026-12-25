@@ -401,3 +401,20 @@ fn a_closed_connection_is_recognised_by_its_old_id() {
     let fresh: Vec<SocketId> = (0..8).map(|_| s.tcp_open().unwrap()).collect();
     assert!(fresh.iter().all(|f| !d.is_or_closed(*f)));
 }
+
+/// A connect to a port of the dynamic range at our own address must not take
+/// that port for its own end: it would reach itself (TCP's simultaneous open)
+/// where nobody listens. The ports are drawn at random: so often it happens.
+#[test]
+fn a_connect_does_not_reach_itself() {
+    let mut s = Stack::new([7; 32], Timing::default());
+    let (mut w, mut now) = (Wire::default(), 0);
+    let to = SockAddr::v4(LO, 50_000);
+    for _ in 0..100_000 {
+        let c = s.tcp_open().unwrap();
+        s.tcp_connect(now, &mut w, c, to).unwrap();
+        assert!(s.tcp_sockets().iter().all(|t| t.local != t.remote));
+        s.close(c);
+        settle(&mut s, &mut w, &mut now);
+    }
+}
