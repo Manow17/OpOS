@@ -274,8 +274,11 @@ name = "opos-dxil"
 version = "0.1.0"
 dependencies = [
  "opos-dxcontainer",
+ "opos-gpu",
  "opos-gputypes",
  "opos-shader",
+ "opos-texture",
+ "opos-winabi",
 ]
 
 [[package]]
