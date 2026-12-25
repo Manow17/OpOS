@@ -70,7 +70,13 @@ impl Default for Sha512 {
 
 impl Sha512 {
     pub const fn new() -> Sha512 {
-        Sha512 { h: H0, buf: [0; BLOCK_LEN], used: 0, len: 0 }
+        Sha512::from_state(H0)
+    }
+
+    /// From another initial hash value, for the functions that are SHA-512
+    /// but for it (SHA-384).
+    pub(crate) const fn from_state(h: [u64; 8]) -> Sha512 {
+        Sha512 { h, buf: [0; BLOCK_LEN], used: 0, len: 0 }
     }
 
     /// Takes the next bytes of the message.
