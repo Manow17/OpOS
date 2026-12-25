@@ -19,7 +19,7 @@
 //! NT paths (`\??\C:\dir\file`) into (volume, path).
 
 pub mod install;
-mod locks;
+pub mod locks;
 pub mod system;
 
 use crate::drivers::block::{self, BlockDevice};

@@ -519,18 +519,19 @@ const PROCESS_DUP_HANDLE: u32 = 0x40;
 
 /// NtDuplicateObject(source process, source handle, target process, out
 /// target handle* or 0, access, attributes, options). Both process
-/// handles need PROCESS_DUP_HANDLE. A copy of a process, thread or timer
+/// handles need PROCESS_DUP_HANDLE, and neither may be one of the kernel's
+/// helpers unless it is the caller. A copy of a process, thread or timer
 /// handle has the access asked for (generic rights mapped; the source's
 /// with DUPLICATE_SAME_ACCESS), as on Windows (`duphandle.c`); OpOS checks
 /// no other kind's access, so other copies keep the source's.
 pub fn duplicate_object(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (sp, sh, tp, out) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?);
-    let (attrs, options) = (arg(f, 5)? as u32, arg(f, 6)? as u32);
+    let options = arg(f, 6)? as u32;
     // The copy's place is cleared first, whatever fails next.
     if out != 0 {
         write::<u64>(out, 0)?;
     }
-    let source = super::process_with(p, sp, PROCESS_DUP_HANDLE)?;
+    let source = super::process::reachable(p, sp, PROCESS_DUP_HANDLE)?;
     let own = Arc::ptr_eq(&source, p);
     // The pseudo handles stand for the caller's process and thread.
     let (o, flags, access) = match sh {
@@ -544,15 +545,22 @@ pub fn duplicate_object(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     // DUPLICATE_CLOSE_SOURCE closes the source handle whatever happens
     // next, and before the copy is made (in the same process the copy
     // then gets its value), as on Windows. A handle protected from closing
-    // stays open.
-    if options & DUPLICATE_CLOSE_SOURCE != 0 && sh != CURRENT_PROCESS && sh != CURRENT_THREAD && flags & handle::PROTECT_FROM_CLOSE == 0 {
-        let closed = source.handles.lock().remove(sh);
-        drop(closed);
+    // stays open. Locks of a file go only once the copy is there: one in the
+    // same process keeps them (lockshare.c).
+    let close = options & DUPLICATE_CLOSE_SOURCE != 0 && sh != CURRENT_PROCESS && sh != CURRENT_THREAD && flags & handle::PROTECT_FROM_CLOSE == 0;
+    let closed = if close { source.handles.lock().remove(sh) } else { None };
+    let done = if tp == 0 && out == 0 { Ok(SUCCESS) } else { copy_to(f, p, o, flags, access) };
+    if let Some(o) = closed {
+        crate::proc::handle_closed(&source, o);
     }
-    if tp == 0 && out == 0 {
-        return Ok(SUCCESS);
-    }
-    let target = super::process_with(p, tp, PROCESS_DUP_HANDLE)?;
+    done
+}
+
+/// The second half of [`duplicate_object`]: a handle to `o` in the target
+/// process. The source has these flags and grants this access.
+fn copy_to(f: &InterruptFrame, p: &Arc<Process>, o: Object, flags: u8, access: u32) -> SysResult {
+    let (tp, out, attrs, options) = (arg(f, 2)?, arg(f, 3)?, arg(f, 5)? as u32, arg(f, 6)? as u32);
+    let target = super::process::reachable(p, tp, PROCESS_DUP_HANDLE)?;
     // A section handle carries its access (Windows checks it when mapping),
     // so a copy with other access is a handle of its own.
     let o = match o {
@@ -583,7 +591,9 @@ pub fn duplicate_object(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     if out != 0 {
         if let Err(e) = write(out, h) {
             let o = target.handles.lock().remove(h);
-            drop(o);
+            if let Some(o) = o {
+                crate::proc::handle_closed(&target, o);
+            }
             return Err(e);
         }
     }

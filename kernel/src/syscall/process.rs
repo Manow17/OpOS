@@ -255,6 +255,16 @@ pub(super) fn is_trusted(q: &Process) -> bool {
     crate::audio::is_mixer(q) || crate::gui::display::owner() == Some(q.pid)
 }
 
+/// The process handle `h` names, if it grants `right` and the process is
+/// open to `p`: its own always is; one of the kernel's helpers is not.
+pub(super) fn reachable(p: &Arc<Process>, h: u64, right: u32) -> Result<Arc<Process>, NtStatus> {
+    let q = super::process_with(p, h, right)?;
+    if !Arc::ptr_eq(&q, p) && is_trusted(&q) {
+        return Err(ACCESS_DENIED);
+    }
+    Ok(q)
+}
+
 /// ProcessBasePriority (an i32: 1 up to what the base is now, more needs a
 /// privilege no program has), ProcessPriorityClass (a byte that says
 /// whether the process is in the foreground, which nothing here uses, and

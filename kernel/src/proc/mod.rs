@@ -819,6 +819,18 @@ pub fn exit_current_thread(status: NtStatus) -> ! {
     sched::exit_current();
 }
 
+/// A handle of `p` is gone and named `o`. With the last one of a file object
+/// go the locks that the process has through it, though another process may
+/// have the file object too.
+pub fn handle_closed(p: &Process, o: handle::Object) {
+    if let handle::Object::File(file) = &o
+        && file.has_locks_of(p.pid)
+        && !p.handles.lock().names_file(file)
+    {
+        file.drop_locks_of(p.pid);
+    }
+}
+
 /// Releases everything a process owns once its last thread is gone.
 fn finish_process(p: &Arc<Process>, status: NtStatus) {
     crate::io::process_ending(p);

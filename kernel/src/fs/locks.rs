@@ -15,15 +15,22 @@
 //!   they came, but a request that need not wait is not held up by them.
 //! * Views of a mapped file and changes of its size are not held up.
 //!
-//! Locks go when the last handle to their file object closes, or when the
-//! process that took them ends.
+//! A process's locks go when it closes its last handle to the file object,
+//! though others may still have one, or when it ends (lockshare.c).
+//!
+//! OpOS keeps at most [`MOST`] locks of one file, held and waiting: every
+//! look at them is one walk with the interrupts off.
 
 use super::File;
 use crate::io::{Irp, Owner};
+use crate::mm::{PAGE_SIZE, pmm};
 use crate::ntstatus::*;
 use crate::sync::SpinLock;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+
+/// The most locks of one file, held and waiting.
+pub const MOST: usize = 4096;
 
 /// Whose a lock is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,10 +56,29 @@ impl Lock {
     }
 }
 
+/// A request that waits for its lock. The numbers go up in the order in
+/// which the requests came.
+struct Waiting {
+    number: u64,
+    want: Lock,
+    irp: Arc<Irp>,
+}
+
 struct Table {
     /// Always has room for the waiting ones too.
     held: Vec<Lock>,
-    waiting: Vec<(Lock, Arc<Irp>)>,
+    waiting: Vec<Waiting>,
+    next: u64,
+}
+
+/// Makes `list` hold `len` entries without growing again; false without the
+/// memory, of which the kernel's reserve is no part.
+fn room<T>(list: &mut Vec<T>, len: usize) -> bool {
+    if len <= list.capacity() {
+        return true;
+    }
+    let len = len.max(list.capacity() * 2).max(8);
+    pmm::user_headroom((len * size_of::<T>()).div_ceil(PAGE_SIZE as usize) + 1) && list.try_reserve_exact(len - list.len()).is_ok()
 }
 
 impl Table {
@@ -62,8 +88,9 @@ impl Table {
 
     /// Makes room for one more lock, held or waiting.
     fn reserve(&mut self) -> Result<(), NtStatus> {
-        let room = crate::mm::pmm::user_headroom(1) && self.held.try_reserve(self.waiting.len() + 1).is_ok() && self.waiting.try_reserve(1).is_ok();
-        if room { Ok(()) } else { Err(INSUFFICIENT_RESOURCES) }
+        let (held, waiting) = (self.held.len(), self.waiting.len());
+        let fits = held + waiting < MOST && room(&mut self.held, held + waiting + 1) && room(&mut self.waiting, waiting + 1);
+        if fits { Ok(()) } else { Err(INSUFFICIENT_RESOURCES) }
     }
 }
 
@@ -72,7 +99,7 @@ pub struct Locks(SpinLock<Table>);
 
 impl Locks {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self(SpinLock::new(Table { held: Vec::new(), waiting: Vec::new() })))
+        Arc::new(Self(SpinLock::new(Table { held: Vec::new(), waiting: Vec::new(), next: 0 })))
     }
 
     /// Takes a lock. Where it is refused, `irp` waits for it (false); without
@@ -87,21 +114,32 @@ impl Locks {
         let irp = irp.ok_or(LOCK_NOT_GRANTED)?;
         let owner: Weak<Self> = Arc::downgrade(self);
         irp.set_owner(owner);
-        t.waiting.push((want, irp.clone()));
+        let number = t.next;
+        t.next += 1;
+        t.waiting.push(Waiting { number, want, irp: irp.clone() });
         Ok(false)
     }
 
-    /// Gives waiting requests the locks that are free now.
+    /// Gives waiting requests the locks that are free now. One walk is
+    /// enough: a lock given to a later request frees none for an earlier
+    /// one. The table is let go after each request, so that no look at it
+    /// takes longer than one walk through its locks.
     fn settle(&self) {
-        let next = || {
-            let mut t = self.0.lock();
-            let i = t.waiting.iter().position(|(want, _)| t.grants(want))?;
-            let (lock, irp) = t.waiting.remove(i);
-            t.held.push(lock);
-            Some(irp)
-        };
-        while let Some(irp) = next() {
-            irp.complete(SUCCESS, &[], 0);
+        let mut from = 0;
+        loop {
+            let ready = {
+                let mut t = self.0.lock();
+                let i = t.waiting.partition_point(|w| w.number < from);
+                let Some(w) = t.waiting.get(i) else { return };
+                from = w.number + 1;
+                if !t.grants(&w.want) {
+                    continue;
+                }
+                let w = t.waiting.remove(i);
+                t.held.push(w.want);
+                w.irp
+            };
+            ready.complete(SUCCESS, &[], 0);
         }
     }
 
@@ -121,8 +159,8 @@ impl Locks {
     fn drop_all(&self, gone: impl Fn(&Holder) -> bool) {
         let next = || {
             let mut t = self.0.lock();
-            let i = t.waiting.iter().position(|(want, _)| gone(&want.holder))?;
-            Some(t.waiting.remove(i).1)
+            let i = t.waiting.iter().position(|w| gone(&w.want.holder))?;
+            Some(t.waiting.remove(i).irp)
         };
         while let Some(irp) = next() {
             irp.complete(RANGE_NOT_LOCKED, &[], 0);
@@ -135,7 +173,7 @@ impl Locks {
 impl Owner for Locks {
     fn withdraw(&self, irp: &Arc<Irp>) -> bool {
         let mut t = self.0.lock();
-        let i = t.waiting.iter().position(|(_, w)| Arc::ptr_eq(w, irp));
+        let i = t.waiting.iter().position(|w| Arc::ptr_eq(&w.irp, irp));
         i.map(|i| t.waiting.remove(i)).is_some()
     }
 }
@@ -180,8 +218,16 @@ impl File {
         self.locks().drop_all(|h| h.file == id);
     }
 
-    /// `process` ended: its locks go, though other processes may still have
-    /// handles to the file object.
+    /// Whether `process` holds a lock, or waits for one, through this file
+    /// object.
+    pub fn has_locks_of(&self, process: u64) -> bool {
+        let id = self.object_id();
+        let t = self.locks().0.lock();
+        t.held.iter().chain(t.waiting.iter().map(|w| &w.want)).any(|l| l.holder.file == id && l.holder.process == process)
+    }
+
+    /// `process` ended or closed its last handle: its locks go, though other
+    /// processes may still have handles to the file object.
     pub fn drop_locks_of(&self, process: u64) {
         let id = self.object_id();
         self.locks().drop_all(|h| h.file == id && h.process == process);

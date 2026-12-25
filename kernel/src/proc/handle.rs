@@ -165,6 +165,11 @@ impl HandleTable {
         }
     }
 
+    /// Whether a handle names this file object.
+    pub fn names_file(&self, file: &Arc<crate::fs::File>) -> bool {
+        self.slots.iter().any(|s| matches!(s, Slot::Used(Object::File(f), _, _) if Arc::ptr_eq(f, file)))
+    }
+
     pub fn remove(&mut self, h: u64) -> Option<Object> {
         let i = index(h)?;
         let slot = self.slots.get_mut(i)?;

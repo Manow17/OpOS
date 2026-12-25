@@ -6,6 +6,7 @@
 //! What cannot be read is not copied at all (STATUS_PARTIAL_COPY, 0 bytes);
 //! what cannot be written stops the copy there.
 
+use super::process::reachable;
 use super::{PROCESS_QUERY_ANY, SysResult, arg, process_with};
 use crate::arch::idt::InterruptFrame;
 use crate::mm::aspace::{Kind, MEM_RESERVE, prot};
@@ -25,17 +26,6 @@ const STACK: u32 = MEM_RESERVE | MEM_STACK;
 
 /// Bytes copied from one process to another at a time.
 const CHUNK: u64 = 64 << 10;
-
-/// The process handle `h` names, if it grants `right` and the process's
-/// memory is open to `p`: its own always is; that of the kernel's helpers
-/// (which may do what no program may) is not.
-fn reachable(p: &Arc<Process>, h: u64, right: u32) -> Result<Arc<Process>, NtStatus> {
-    let q = process_with(p, h, right)?;
-    if !Arc::ptr_eq(&q, p) && super::process::is_trusted(&q) {
-        return Err(ACCESS_DENIED);
-    }
-    Ok(q)
-}
 
 /// The process whose memory the caller changes: not one that has ended.
 fn owner(p: &Arc<Process>, h: u64) -> Result<Arc<Process>, NtStatus> {
@@ -142,7 +132,8 @@ fn copy_arguments(f: &InterruptFrame) -> Result<(u64, u64, u64, u64), NtStatus> 
 }
 
 /// Copies `size` bytes in chunks: `step(offset, chunk)` copies one and returns
-/// how many bytes of it got there, and whether that was all.
+/// how many bytes of it got there, and whether that was all. A thread that is
+/// to end does not finish the copy.
 fn copy(size: u64, copied: u64, mut step: impl FnMut(u64, &mut [u8]) -> (u64, bool)) -> SysResult {
     let room = size.min(CHUNK) as usize;
     let mut chunk = Vec::new();
@@ -153,7 +144,7 @@ fn copy(size: u64, copied: u64, mut step: impl FnMut(u64, &mut [u8]) -> (u64, bo
     chunk.resize(room, 0);
     let mut done = 0;
     let mut whole = true;
-    while whole && done < size {
+    while whole && done < size && !crate::proc::current_killed() {
         let n = (size - done).min(CHUNK) as usize;
         let (got, all) = step(done, &mut chunk[..n]);
         done += got;
@@ -162,7 +153,7 @@ fn copy(size: u64, copied: u64, mut step: impl FnMut(u64, &mut [u8]) -> (u64, bo
     if copied != 0 {
         write::<u64>(copied, done)?;
     }
-    Ok(if whole { SUCCESS } else { PARTIAL_COPY })
+    Ok(if done == size { SUCCESS } else { PARTIAL_COPY })
 }
 
 /// NtReadVirtualMemory(process, base, buffer, size, out copied* or 0).

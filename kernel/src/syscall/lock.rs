@@ -39,6 +39,18 @@ fn lockable(p: &Arc<Process>, h: u64) -> Result<Lockable, NtStatus> {
     }
 }
 
+/// Gives up the caller's locks if its last handle to `file` was closed while
+/// it took one: nobody would do so later.
+fn give_up_if_closed(p: &Process, h: u64, file: &Arc<File>) {
+    let named = {
+        let table = p.handles.lock();
+        matches!(table.get(h), Some(Object::File(f)) if Arc::ptr_eq(&f, file)) || table.names_file(file)
+    };
+    if !named {
+        file.drop_locks_of(p.pid);
+    }
+}
+
 /// NtLockFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
 /// ByteOffset, Length, Key, FailImmediately, ExclusiveLock)
 pub fn lock_file(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
@@ -57,7 +69,10 @@ pub fn lock_file(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let done = Completion::start(&file.fio, event, apc, apc_context, iosb)?;
     if at_once {
         return match file.lock_range(holder, start, length, exclusive, None) {
-            Ok(_) => Ok(done.finish(None, SUCCESS, 0, true)),
+            Ok(_) => {
+                give_up_if_closed(p, h, &file);
+                Ok(done.finish(None, SUCCESS, 0, true))
+            }
             Err(e) => {
                 // As Windows does here, this is told like an I/O that ended
                 // later: in the block, by the event, to the port.
@@ -69,8 +84,12 @@ pub fn lock_file(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     }
     let irp = Irp::new(p, &file.fio, done, 0, 0)?;
     match file.lock_range(holder, start, length, exclusive, Some(&irp)) {
-        Ok(true) => Ok(irp.complete_here(SUCCESS, 0)),
+        Ok(true) => {
+            give_up_if_closed(p, h, &file);
+            Ok(irp.complete_here(SUCCESS, 0))
+        }
         Ok(false) => {
+            give_up_if_closed(p, h, &file);
             irp.cancel_if_requested();
             if !file.fio.is_synchronous() {
                 return Ok(PENDING);

@@ -387,7 +387,7 @@ fn close(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         }
         table.remove(h).ok_or(INVALID_HANDLE)?
     };
-    drop(object); // outside the handle-table lock
+    proc::handle_closed(p, object); // outside the handle-table lock
     Ok(SUCCESS)
 }
 

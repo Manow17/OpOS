@@ -1288,9 +1288,7 @@ fn input_call(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
                 return Err(INVALID_PARAMETER);
             }
             let bytes = size[0] as usize * size[1] as usize * 4;
-            let mut pixels = Vec::new();
-            pixels.try_reserve_exact(bytes).map_err(|_| NO_MEMORY)?;
-            pixels.resize(bytes, 0);
+            let mut pixels = super::file::buffer(bytes)?;
             copy_from_user(&mut pixels, i.pixels)?;
             u64::from(WM.lock().cursors.add(p.pid, size, [i.hot_x, i.hot_y], pixels)?)
         }
@@ -1745,7 +1743,9 @@ fn send_message(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
                 return Err(werr(0));
             }
             let number = matches!(m, Marshal::Item { drawn, strings } if style & drawn != 0 && style & strings == 0);
-            let data = if tpid != p.pid && m != Marshal::None && !number { Some(marshal_in(m, c.wparam, c.lparam, ansi)?) } else { None };
+            // An edit control without a rectangle takes its own again.
+            let none = c.lparam == 0 && matches!(c.message, EM_SETRECT | EM_SETRECTNP);
+            let data = if tpid != p.pid && m != Marshal::None && !number && !none { Some(marshal_in(m, c.wparam, c.lparam, ansi)?) } else { None };
             let is_hung = (c.flags & (abi::SEND_ABORT_IF_HUNG | abi::SEND_NO_TIMEOUT_IF_NOT_HUNG) != 0) && queue::hung(&tq);
             if c.flags & abi::SEND_ABORT_IF_HUNG != 0 && is_hung {
                 return Err(werr(ERROR_TIMEOUT));

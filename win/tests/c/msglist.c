@@ -134,6 +134,11 @@ int main(int argc, char **argv)
     memset(&r, 0, sizeof r);
     SAY("EM_GETRECT", SendMessageA(edit, EM_GETRECT, 0, (LPARAM)&r));
     printf("  %ld %ld %ld %ld\n", r.left, r.top, r.right, r.bottom);
+    SAY("EM_SETRECT, none", SendMessageA(edit, EM_SETRECT, 0, 0));
+    SAY("EM_SETRECTNP, none", SendMessageA(edit, EM_SETRECTNP, 0, 0));
+    memset(&r, 0, sizeof r);
+    SAY("EM_GETRECT", SendMessageA(edit, EM_GETRECT, 0, (LPARAM)&r));
+    printf("  %ld %ld %ld %ld\n", r.left, r.top, r.right, r.bottom);
 
     printf("-- posts\n");
     SAY("LB_ADDSTRING", PostMessageA(list, LB_ADDSTRING, 0, (LPARAM) "x"));
