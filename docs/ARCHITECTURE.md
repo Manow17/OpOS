@@ -9002,6 +9002,12 @@ as the picture: games try things and read what comes back.
   (position, clip distances, layer) has slots of its own behind them. `link`
   joins two stages: it drops what nobody reads, gives 0 for what is missing
   (in Direct3D 9 too: measured) and packs the rest into the rasterizer's 32.
+  Where a geometry shader writes the primitive's number, it stands in an
+  ordinary slot, and `link` makes the pixel shader read it from there instead
+  of `System(PrimitiveId)`: no back end has to know.
+* **A pixel shader that runs once a sample** sees the whole pixel's coverage
+  each time, not one bit, and only inputs of the kind `sample` move; position
+  and the rest stay where they were (WARP, measured).
 * **Compiling is apart from pipelines.** A back end compiles a shader once
   (`Backend::code`), whatever states it is used with; a pipeline is then a
   matter of microseconds. Direct3D 9 and 11 choose states before every draw, so
@@ -9391,7 +9397,8 @@ pub struct HelpMore {
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Cut { pub points: Vec<[f32; 2]>, pub indices: Vec<u32> } // indices: 1, 2 or 3 a primitive
 /// Factors as the hull shader gave them. The same points in the same order
-/// as WARP; a factor of 0 or less, or no number, gives nothing. `into` keeps its memory.
+/// as WARP. An *edge* of 0 or less, or no number, gives nothing; the inside of a
+/// quad may be negative. Nobody holds factors to `maxtessfactor`. `into` keeps its memory.
 pub fn cut(domain: Domain, tess: &Tess, edges: [f32; 4], inside: [f32; 2], into: &mut Cut);
 ```
 
@@ -9505,8 +9512,9 @@ pub struct Pending { state: () }
 impl Pending { pub fn wait(&self) -> Result<Arc<Ready>, Refused>; }
 
 /// Drops outputs nobody reads, gives 0 for what is missing, packs the
-/// rest into the rasterizer's 32 slots.
-pub fn link(from: &Shader, to: &Shader) -> (Shader, Shader);
+/// rest into the rasterizer's 32 slots. `primitive`: the slot where a
+/// geometry shader writes SV_PrimitiveID, which `to` then reads, flat.
+pub fn link(from: &Shader, to: &Shader, primitive: Option<u32>) -> (Shader, Shader);
 
 /// Everything that chooses a pipeline, equal bit for bit.
 pub struct Pipelines { list: () }
