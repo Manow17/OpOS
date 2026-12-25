@@ -1,0 +1,3 @@
+/* The icons shinfo.c takes out of itself. */
+3 ICON "ctlstatic.ico"
+7 ICON "ctlused.ico"

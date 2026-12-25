@@ -1,0 +1,16 @@
+[package]
+name = "opos-shelltext"
+description = "What OpOS's shell DLLs (shell32, shlwapi, shcore and their neighbours) share: strings that programs pass, in UTF-16 and the ANSI code page"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "opos_shelltext"
+test = false
+bench = false
+doctest = false
+
+[dependencies]
+opos-rtl = { path = "../../rtl" }
