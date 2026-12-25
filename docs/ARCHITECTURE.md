@@ -3653,7 +3653,7 @@ or history.
 ## Networking (Phase 6)
 
 This section is the design the pieces of Phase 6 follow (their order is in
-[ROADMAP.md](ROADMAP.md#phase-6-networking)). It was written as a plan;
+[ROADMAP.md](ROADMAP.md#phase-6-networking-done)). It was written as a plan;
 each piece marks what it built, as Phase 5's did. Piece 1 built the
 network devices' interface, virtio-net, the `net` thread, the kernel's
 random numbers and the harness's frame-level peer; piece 2 the stack's
@@ -5579,7 +5579,7 @@ real network); STATUS.md gives them with the host's load.
 ## Audio and game input (Phase 7)
 
 The design the pieces of Phase 7 were built on (their order is in
-[ROADMAP.md](ROADMAP.md#phase-7-audio-and-game-input)). What they share was
+[ROADMAP.md](ROADMAP.md#phase-7-audio-and-game-input-done)). What they share was
 fixed here first, to the byte, so that nineteen of them could be built at the
 same time ([The interfaces](#the-interfaces)); how each part came out is under
 [Sound as built](#sound-as-built) and
@@ -8888,6 +8888,793 @@ the screen), `present_copy` against `present_flip`.
 | Setting modes on real hardware, several screens, sound over HDMI | after the first light on a real PC |
 | Video decoding, Vulkan, OpenGL | no phase yet |
 | Other sizes than 96 DPI, colour management | the desktop's own leftovers |
+
+## Direct3D and Game Mode (Phase 9)
+
+Games draw with Direct3D 9, 11 or 12. OpOS gives them these three (and 10 on
+top of 11) over its own [graphics layer](#the-graphics-layer), reads
+Microsoft's shader bytecodes with translators of its own, and puts their
+pictures on the screen through DXGI. Game Mode sees to it that a game in
+front gets the machine. The pieces are in ROADMAP.md, Phase 9.
+
+### What this rests on (Phase 9)
+
+Measured on the build PC (Windows 11 build 26300) before the plan was
+written: Microsoft's runtimes on WARP, Direct3D 9 on its reference device,
+import tables of the games and programs installed there. No program was run.
+
+| Question | Measured |
+| --- | --- |
+| What do games ask for? | Of 10 x64 games: `dxgi` 6 (and 1 loads it later), `d3d11` 5 (1), `d3d12` 2 (3), `d3d9` 1 (1), `d3dcompiler_47` 2, `d3dx9_43` and `d3dx11_43` 1. None: `d3d10*`, `ddraw`. Of `d3d9.dll` nobody imports more than the two Create functions and D3DPERF's |
+| Do they start on OpOS? | None of the 10 got past the loader before this phase: each lacks 20 to 306 functions of kernel32, user32 and others (piece 6) |
+| Who compiles HLSL while it runs? | At most 4 of the 10 (they hold the name `D3DCompile`; a call was not seen). Two of them bring their own compiler, two do not |
+| Microsoft's helper DLLs | `d3dx*` and `d3dcompiler_43` are not part of Windows: a program or its installer brings them. The `d3dcompiler_47` that programs carry needs 8 functions OpOS lacks, `d3dx9_43` 23 |
+| Can our own DLLs run on the PC? | Windows takes `d3d9`, `d3d11`, `d3d12` and `dxgi` from the program's folder first, none is a "known DLL": a test program with OpOS's DLLs beside it runs them natively, without QEMU |
+| Is WARP a judge for everything? | For 10 to 12 yes. For 9 only as a second one: `Direct3DCreate9On12` takes a WARP device only if that says it is the display's adapter, and else quietly gives one of the PC's card (`gpu/d3d/sm3/windows/judge.cpp` does the first and checks before it draws). The reference device (`d3dref9.dll`, in the SDK) draws off the screen, shader model 3, and is exact for corners on 1/16 of a pixel |
+| What does the software GPU manage? | 513 million samples and 3.4 million triangles a second with the simplest shaders on 8 threads, 4.5 µs a draw. Old and small games at 5 to 25 pictures a second on a real processor (judged, not measured); in QEMU 50 to 100 times less |
+| COM tables without a tool | `macro_rules!` makes them: Microsoft's `d3d11.h` called an object made that way, the methods in their slots, those not written answering E_NOTIMPL |
+
+**What follows:** Direct3D 11 and 12 with DXGI come first, 9 beside them,
+10 falls out of 11. The answer to a wrong call is as much a part of the work
+as the picture: games try things and read what comes back.
+
+### Where the parts run (Phase 9)
+
+```
+ game.exe ── d3d11.dll  d3d12.dll  d3d9.dll  d3d10*.dll  dxgi.dll  d3dcompiler_47.dll
+                 └────────┴──── forward to ────┴──────────┴───────────┘
+                                    ▼
+ opd3d.dll   opos-d3d-d3d11 (and 10)  opos-d3d-d3d12  opos-d3d-d3d9  opos-d3d-compiler
+             opos-d3d-dxgi: factories, outputs, swap chains          (over opos-hlsl)
+             opos-d3d-common: the process's GPU, shaders, pipelines, rings, barriers
+             opos-dxbc  opos-dxil  opos-sm3: bytecode to the shader form
+             opos-gpu: the layer, with both back ends
+                                    ▼
+ ───────────────────────── \Device\Gpu ─────────────────────────
+             chains ─► the compositor, or straight to the screen
+             Game Mode: processor and GPU for the program in front
+```
+
+* **One DLL holds everything**, `opd3d.dll`; the names programs know are thin
+  DLLs that forward to it, as `xaudio2_8` does. DXGI makes a swap chain whose
+  pictures belong to a Direct3D 11 device: objects of Rust cannot cross
+  between two copies of the same crate. And a process needs one crew of
+  threads, one cache of shaders, one list of windows with chains, one table
+  of border colours. A copy of the layer in each DLL would have cost 1.2 MB
+  each besides.
+* **A program's own DLL wins.** `d3d*`, `dxgi` and `d3dcompiler*` are not among
+  the names that always come from the system: a mod's `dxgi.dll` beside the
+  game loads first and may load the system's by its full path. (Piece 6: a
+  second DLL of the same base name from another folder is another DLL.)
+* **`opd3d.dll` does nothing when it is loaded.** The GPU is opened and threads
+  start at the first factory or device: DllMain may do neither.
+* **Bases:** 0x7FFC_2000_0000 `opd3d`, then `dxgi`, `d3d11`, `d3d12`, `d3d9`,
+  `d3d10`, `d3d10_1`, `d3d10core`, `d3dcompiler_47`, 256 MiB apart.
+* **As a program on Windows:** the same crates built with the layer's `host`
+  feature. That is how most tests run ([below](#what-tests-it-phase-9)).
+
+### Objects
+
+* **Tables** come from `interface!` (`win/d3d/abi`), one entry for each
+  interface with its base, its IID and its methods in order. A class writes
+  the methods it has; every other one says its name once in the debug output
+  and answers E_NOTIMPL, zero or nothing. No slot is ever null.
+* **Slots are checked against the SDK's headers**, not by eye: `cargo xtask
+  d3d-check` reads `DECLSPEC_XFGVIRT(interface, method)` (d3d9.h: the order of
+  its STDMETHOD lines), IIDs and, through a small C++ program, the size and
+  offsets of each structure. Its result is a table in the repository that
+  other hosts test against: names and numbers of an interface, nothing else
+  of the headers.
+* **A method that returns a structure** (`ID3D12Resource::GetDesc`,
+  `GetCPUDescriptorHandleForHeapStart`, `GetAdapterLuid`) takes a hidden
+  pointer after `this`, in C++ also for eight bytes.
+* **Two counts.** What a program releases for the last time stays alive while
+  a context has it bound or a view shows it, and `Get` returns the same
+  pointer, with a count of 1. `Counts::refs` is the program's, `holds` ours.
+  Each child holds its device.
+* **One object, several faces.** The texture of a back buffer is also an
+  IDXGISurface; a Direct3D 11 device is also IDXGIDevice and, made by
+  `d3d10.dll`, ID3D10Device. A Direct3D 11 texture answers ID3D10Texture2D.
+* **Private data** (names, interfaces that are counted) is one helper for all.
+* **What is equal is shared:** state objects of Direct3D 10 and 11 with equal
+  descriptions are the same pointer after fields without effect are put to
+  their defaults (4,096 of a kind at most); so are Direct3D 12's root
+  signatures. There is one ID3D12Device for each adapter in a process.
+
+### Shaders on their way
+
+* **Three translators, [one
+  form](#a-shaders-form-gputypessrcshaderrs-piece-1-opos-shader-passes-it-on).**
+  What they take and give stands in `gpu/types/src/front.rs`: `parse` checks the container and says what the
+  shader needs before anything is bound (`Facts`); `translate` writes it in
+  the shader form for one way of binding it (`Places`). DXBC (4.0 to 5.1),
+  DXIL (6.0 up) and Direct3D 9's tokens (1.1 to 3.0) with its fixed functions
+  each have a crate, `no_std`, without panics, fuzzed.
+* **The form's new words.** Geometry, hull (once a point, once a patch) and
+  domain shaders; attributes at another place in the pixel; which lanes run
+  (`Ballot`, `ReadLane`), from which every wave operation is built; 64-bit
+  atomics; the stencil reference; the least mip. A back end that cannot run
+  one says so by name (`opos_shader::plain`); none computes wrongly.
+* **What may not move.** Ballot and ReadLane depend on which lanes run: no
+  pass takes them, or what is made of them, across an If or a Loop. Emit
+  reads every output: no store to an output passes it.
+* **Slots.** Direct3D's registers are slots 0 to 31; what the rasterizer reads
+  (position, clip distances, layer) has slots of its own behind them. `link`
+  joins two stages: it drops what nobody reads, gives 0 for what is missing
+  and packs the rest into the rasterizer's 32. Direct3D 9 joins by meaning, not
+  by register, and has a function of its own, `opos_sm3::join`: there a first
+  colour that is missing reads 1, and so does the second one's alpha. Direct3D
+  leaves that open; it is what the PC's card gave, while the reference device
+  gives 0, so pictures of this are not compared with it.
+  Where a geometry shader writes the primitive's number, it stands in an
+  ordinary slot, and `link` makes the pixel shader read it from there instead
+  of `System(PrimitiveId)`: no back end has to know.
+* **A pixel shader that runs once a sample** sees the whole pixel's coverage
+  each time, not one bit, and only inputs of the kind `sample` move; position
+  and the rest stay where they were (WARP, measured).
+* **Compiling is apart from pipelines.** A back end compiles a shader once
+  (`Backend::code`), whatever states it is used with; a pipeline is then a
+  matter of microseconds. Direct3D 9 and 11 choose states before every draw, so
+  without this every new pair of states would compile again. Where a chip
+  needs a state in the code (Xe-LP: vertex layouts, targets), the back end
+  keeps variants of its own.
+* **When.** `CreateVertexShader` and its kin parse at once (they must refuse
+  bad bytes) and hand translating and compiling to `Workers`; the first draw
+  waits for what is not ready. `CreateGraphicsPipelineState` waits for its
+  own shaders, since programs call it from their loading threads.
+* **The cache is in memory**, by a digest of the bytes and the places.
+  **Nothing goes to the disk:** a compositor's shader takes 19 µs to compile,
+  one of a game an estimated 0.1 to 2 ms, so ten thousand take seconds,
+  spread over the workers. Machine code from a file would also have to be
+  trusted. Piece 26 measures with real sizes (`d3d_shaders`); if a start loses
+  more than five seconds, the *optimized form* is what gets stored, checked
+  again when it is read. Direct3D 12's pipeline libraries and cached blobs work and hold
+  digests.
+* **An endless shader** ends: a loop looks at `Call::stop`, which the queue sets
+  two seconds after the job began, as the kernel does with a real GPU. The
+  device is then removed with DXGI_ERROR_DEVICE_HUNG.
+
+### DXGI
+
+* **Adapters.** The layer's, real ones first. **The software GPU is listed as
+  an ordinary adapter** ("OpOS Software GPU", no SOFTWARE flag, with the
+  screen as its output) wherever no other one can run geometry shaders: games
+  pass over adapters marked as software, and refuse to start without
+  dedicated memory, so it states what a program may take. `EnumWarpAdapter`
+  and `D3D_DRIVER_TYPE_WARP` give the same GPU with the flag, no outputs, and
+  the figures of Windows's.
+* **Outputs and modes** come from user32 (`EnumDisplayMonitors`,
+  `EnumDisplaySettings`; piece 6). `GetDisplayModeList` adds the usual smaller
+  sizes: a full-screen picture of another size is stretched.
+* **Swap chains.** `CreateSwapChain`, `...ForHwnd` for Direct3D 10, 11 and a
+  Direct3D 12 queue. What each kind takes is measured: flip chains formats
+  10, 24, 28 and 87, 2 to 16 buffers, one sample; the older kinds also sRGB,
+  one buffer and several samples. A second flip chain on a window is
+  E_ACCESSDENIED until the first is gone. Not `...ForComposition` or
+  `...ForCoreWindow` (DXGI_ERROR_UNSUPPORTED).
+  * *Flip, Direct3D 12:* every buffer is a picture of the kernel's chain, in
+    turn. A program may ask for 16, so `MAX_BUFFERS` grows to that.
+  * *Flip, Direct3D 11:* `GetBuffer(0)` is always the one to draw into and
+    always the same object; its *picture* changes behind it at Present, and it is
+    taken out of the output merger.
+  * *The older kinds:* a back buffer of our own, copied (or resolved) into the
+    chain's next picture at Present; it stays bound and keeps its contents.
+* **Present** finishes what was drawn, waits while more pictures are on their
+  way than the latency allows (3 at first), and gives the picture to the
+  compositor. Interval 0 to 4. ALLOW_TEARING is accepted: the newest picture
+  wins at the next vertical blank, nothing tears. DO_NOT_WAIT answers
+  WAS_STILL_DRAWING. Damage rectangles are passed on.
+* **The latency's waitable object** is a semaphore that a picture on the
+  screen counts up. Frame statistics come from the kernel, which knows when a
+  picture was shown (`Chain::shown`).
+* **Hidden and covered.** A hidden window's Present answers S_OK and still waits
+  for the screen (measured); OCCLUDED is for full screen without the
+  front window, and for DXGI_PRESENT_TEST then.
+* **Full screen is a window over the whole screen**, topmost while it is in
+  front; the desktop's mode stays. `SetFullscreenState`, `ResizeTarget`,
+  Alt+Enter and `MakeWindowAssociation` do what programs can see of it; the
+  pictures go straight to the screen when they have its size (below).
+* **ResizeBuffers** makes a new chain in the old one's place; the last picture
+  stays until the first new one. While any buffer or view of one is held:
+  INVALID_CALL, as Windows.
+* **Windows inside windows** may have chains (piece 5): launchers and editors
+  need them.
+* **Colour** is sRGB: other colour spaces are "not supported", gamma ramps
+  are drawn in by a last pass and only in full screen.
+
+### Direct3D 11, and 10
+
+* **Feature levels:** 11_0 when geometry and tessellation work, 11_1 with
+  forced sample counts; lower ones when asked for (the first of the
+  program's list that works). `CheckFeatureSupport` and `CheckFormatSupport`
+  say what the layer has, from one table of formats in `common`: typeless
+  formats are a texture of one format seen in its family.
+* **The immediate context** records into a layer list and submits it at Flush,
+  at Present, at a Map that must wait, after a thousand draws, or
+  when the queue is idle. A second list for what must come before
+  (uploads, clears of new textures) goes in front of it.
+* **Binding.** Each graphics stage has 13 root words: where its views, its
+  samplers and the storage views begin in the heaps, the address of its
+  constant data, and the addresses of its first four constant buffers; the
+  other ten are views. Five stages take 65 of the 80, the word that is always
+  zero one more. Before a draw only what changed is written, into a ring of
+  the heap, no further than the registers the shader names.
+* **Constant buffers read 0 behind their end.** The translator keeps a shader
+  inside the size it declares; where the bound buffer is smaller, or there is
+  none, a padded copy or zeros take its place.
+* **Map with DISCARD renames:** a dynamic buffer that the GPU may still read
+  gets another piece of memory; if nothing used it since, the same pointer
+  comes back (measured). Views and constant addresses follow by a serial in
+  the buffer. NO_OVERWRITE writes where it is.
+* **Hazards are silent and exact:** binding a resource as output takes it
+  from every input slot of every stage; binding an output's resource as an
+  input leaves the slot empty; compared part by part. An illegal
+  `OMSetRenderTargets` changes nothing. `Get` shows all of this.
+* **Barriers** come from `Tracker`: the last use of each part. Between two
+  dispatches that store into the same view there is one.
+* **Deferred contexts** write a command stream of their own with holds on
+  what it names and copies of what was mapped; `ExecuteCommandList` plays it.
+  THREADING therefore says "command lists: no", as WARP does.
+* **Queries** are parts that are added up, since a layer's query ends in its
+  list. GetData with DONOTFLUSH never submits. Predication skips when the
+  result *equals* the value given.
+* **Counters of storage views belong to the view**, not to the buffer.
+* **Depth and stencil in one texel** (D24S8: 4 bytes, D32S8: 8) exist only for
+  Map and UpdateSubresource; the layer's two planes are joined there.
+* **Generated mips, UAV clears, blocks copied as numbers** are small draws,
+  dispatches and copies through a buffer; one set for all three runtimes
+  (`common/src/blit.rs`).
+* **Threads.** The device may be called from many threads. The context takes a
+  lock only when the program asks (`ID3D11Multithread`; on by default in 10).
+* **Direct3D 10 and 10.1** are other tables over the same objects.
+  10's effects (`D3D10CreateEffectFromMemory`) are refused.
+
+### Direct3D 12
+
+It maps one to one, because the layer has its shape; what is left is
+bookkeeping and forgiveness.
+
+* **Lists.** Each command list is a layer list that holds nothing and is
+  checked only for safety (`Hold::Nothing`, `Checks::Safe`). Bundles are
+  recorded in our own stream and played into the list that calls them, with
+  the state they inherit.
+* **Mistakes have four answers**, measured, and each kind goes to its own:
+  `Create*` returns an error at once; a wrong command comes out of `Close`,
+  and the device lives; a wrong `Create*View` removes the device; a wrong or
+  missing barrier does nothing. Programs live off the last: their barriers are
+  translated from what our own books say, never refused.
+* **Root signatures** use at most 64 words, root words as Direct3D counts
+  them: a table one, an address two, constants one each. Of the 16
+  left, one is always zero and ten are the addresses of the five
+  stages' constant data. Versions 1.0 to 1.2 are read; their promises about
+  what does not change are not used.
+* **Static samplers** lie behind the program's own in every sampler heap: one
+  table for the device, up to 2,048 different ones, reached through the word
+  that is zero.
+* **Descriptor heaps** are plain memory: 64 bytes a view, 16 a sampler (we say
+  64 and 32: any size would do). A copy is a memcpy; games copy
+  tens of thousands in a frame. CPU-only heaps are the program's own memory.
+  Tier 3; a heap of a million views is 64 MB.
+* **Memory.** Heaps are the layer's memory, committed resources come from the
+  pool; what is released goes when the queues have passed the point they were
+  at: programs do release too early when they end.
+  `MakeResident` and `Evict` succeed and count, the budget is the kernel's limit.
+* **Fences** are the kernel's. Direct3D 12 lets a value go down; ours only
+  grow, so a fence that is signalled lower continues on a new one behind the
+  scenes. After removal they read all ones.
+* **Pipelines:** topology only by kind, the exact one is a command; sub-object
+  streams; the library keeps names and digests.
+* **ExecuteIndirect** with every argument but 11_1's incrementing constant.
+* **Levels:** 11_0 and 11_1 first, shader model 6.6 as far as
+  the translator goes, wave lanes 8, binding tier 3. **12_0 needs tiled
+  resources and min/max filters** and is a piece of its own (25), on the
+  software GPU. A program that asks for it before is told no.
+* **Refused by the capabilities:** ray tracing, mesh shaders, sampler
+  feedback, variable rates, work graphs, enhanced barriers, 16-bit
+  arithmetic, tiled resources until 25, video. A game that asks finds "not
+  supported", never a call that lies.
+* **A game with its own `D3D12Core.dll`** (it exports `D3D12SDKVersion`) gets the
+  system's: that DLL talks to a Windows driver. Any version number is
+  accepted.
+
+### Direct3D 9
+
+* **What it is on the layer:** render, sampler and texture-stage states are a
+  key; part of it goes into the pipeline, part into the shader (alpha test,
+  fog, fixed functions, formats that need work after the filter), part into
+  a block of device state that the shaders read as a second constant buffer
+  (reference values, fog's numbers, the viewport, clip planes). Shaders with states in them
+  are made when first drawn, by a worker if a frame can wait.
+* **Constants:** a buffer for each stage in the ring, up to the highest
+  register the shader reads, written when something changed.
+* **Pixels lie half a pixel elsewhere**: middles at whole coordinates. **The
+  translated vertex shader moves the position**, by numbers in the block of
+  state; the runtime gives the viewport as it is and never moves it again.
+* **Formats:** what a graphics card of today refuses is refused (R8G8B8, P8,
+  D32); L8, A8L8, A2R10G10B10 are swizzles; a channel the format lacks reads 1.
+  sRGB is by a second view.
+* **Pools.** Managed is a copy in memory with the dirty rectangles, uploaded
+  before a draw reads it; default, dynamic, system memory and scratch lock as
+  measured (which flags fail where; buffers check nothing).
+* **Lost devices.** Nothing is lost by itself: windowed programs never see it.
+  A full-screen one that loses the front gets D3DERR_DEVICELOST from Present
+  and TestCooperativeLevel until it is back, then DEVICENOTRESET, because
+  programs are written for that. `Reset` fails while any default-pool
+  resource, state block or query is held.
+* **State blocks** record exactly the states Windows's do (103, 62 and 45 of
+  them); SetRenderTarget(0) resets the viewport and scissor.
+* **Point sprites** need no stage of their own: the vertex shader hands on
+  the square's corner and 1 / its size, flat, in slot 12, and the pixel shader
+  works out the coordinates. Only fill mode POINT uses a geometry shader that
+  the runtime writes. **Copies** go only where they may; a stretched one is a draw.
+* **Windows and full screen** through the same chains as DXGI, the older
+  kinds; `FLIPEX` the newer. 9Ex: no lost device, no managed pool.
+* **Left out:** texture-coordinate wrap (WRAP0 to 15), software vertex
+  processing's extra 8,192 constants, `ProcessVertices`, N-patches,
+  D3D9On12, video overlays.
+
+### Geometry, tessellation and stream output
+
+* **On the software GPU** they stand between shading the vertices and
+  building primitives (`gpu/raster`). A chunk of primitives gathers its
+  input, runs the shaders eight lanes at a time and hands corners on in the
+  primitives' order, so that pictures do not depend on the number of threads.
+* **Stream output keeps one order over all threads:** each round's chunks
+  count first, one thread adds up, then all copy. Whole primitives only; what
+  did not fit is counted.
+* **The tessellator** is a crate without shaders, in fixed point: it must give
+  WARP's points *and* WARP's order, since both show (`SV_PrimitiveID`,
+  stream output, overlapping triangles). It is written from the functional
+  specification and measured through WARP's stream output.
+* **Xe-LP says no to all three**, and to the form's new words, as long as it has
+  not run on a chip: `Info::geometry` and `tessellation` stay false,
+  and DXGI then lists the software GPU as the one for games.
+
+### The shader compiler
+
+**It belongs in the phase.** One of the ten games imports Windows's own
+`d3dcompiler_47.dll` and brings none, and debug overlays usually compile
+their shaders when they start (known, not measured). Programs that bring
+Microsoft's run that one: piece 6 gives it the eight functions.
+
+* `opos-hlsl` reads HLSL up to shader model 5.1 without classes and
+  interfaces: preprocessor, types and overloads, functions inline, loops
+  unrolled where they must be. It gives the shader form, so the passes and
+  the interpreter serve it as they are.
+* **It writes DXBC**, not a private format: bytes stay valid on Windows, WARP
+  runs them in our tests, reflection and stripping need no second way.
+  Profiles 4_0 to 5_1 and 4_0_level_9_*. Not 2_0 and 3_0: programs of
+  Direct3D 9 compile through `d3dx9_43`, which brings Microsoft's.
+* Messages have fxc's form and numbers for the usual mistakes, with
+  file, line and column: programs show them and some read them.
+* `D3DReflect`, `D3DGetBlobPart`, `D3DStripShader`, `D3DPreprocess`,
+  `D3DCreateBlob`, `D3DDisassemble` stand without the compiler.
+* **Effects** (`fx_*`), linking and function graphs are refused.
+* **`d3dx9_*`, `d3dx10_*`, `d3dx11_*` are not written.** They are not part of
+  Windows; the program's own copy runs once the functions it imports exist (piece 6).
+
+### Hostile bytes and calls
+
+* A shader, a blob and a root signature are data from anywhere: every
+  translator has limits (`front::limit`), a fuzz target, and gives an error.
+* A call with a wild pointer ends the program that made it, as on Windows.
+  It cannot reach further: the runtime has no rights the program lacks, the
+  kernel trusts no number of it, and the software GPU's threads are its own.
+* Views are bounded by the back end. Addresses in the root are not, in
+  Direct3D either; a wrong one ends the program (software) or its device (a
+  real GPU).
+* The HLSL compiler limits nesting, expansion of macros, unrolling and the
+  size of what it makes.
+
+### Game Mode
+
+Decided and built by piece 5; no other piece changes it.
+
+* **A game** is the program whose window is in front, whose chain (or one in
+  a window inside) covers the whole screen, and that gave a picture in the
+  last ten seconds. Nothing is guessed from names. The switch is Windows's
+  value (`HKCU\Software\Microsoft\GameBar\AutoGameModeEnabled`); a list in
+  `HKCU\Software\OpOS\GameMode\Programs` says always or never for a program.
+* **The processor.** The game gets no priority of its own, so pretending to
+  be one gains nothing. Threads of *other* programs that use more than 5% of
+  a processor run below it. Light threads, sound, the compositor and the
+  shell run above. Nothing is paused or frozen, and nobody starves: who is
+  held back for 0.1 s gets a turn, all together at most a tenth of the
+  processors' time.
+* **The GPU.** The game's jobs come first; one that waits too long gets a turn;
+  the compositor's own queue is never held.
+* **Pictures straight to the screen.** When the topmost thing on the screen is
+  one opaque picture of exactly its size, the screen reads it, Game Mode or
+  not: no copy, no composing. Anything above it (the launcher, a
+  notification, the volume) composes that same frame again.
+
+### Phase 9's interfaces
+
+Piece 7 puts these definitions into the tree as they stand, refusing
+honestly. They were compiled against the crates of Phase 8; a change goes
+through the coordinator.
+
+```
+opos-gputypes ─► opos-shader ─► opos-dxbc, opos-dxil, opos-sm3 (over opos-dxcontainer)
+opos-gputypes ─► opos-tess ─► opos-raster
+opos-com ─► opos-d3d-abi ─► opos-d3d-common ◄─ opos-gpu, the three translators
+opos-d3d-common ─► opos-d3d-dxgi ─► opos-d3d-d3d11, opos-d3d-d3d12, opos-d3d-d3d9
+opos-dxcontainer ─► opos-hlsl ─► opos-d3d-compiler
+all of opos-d3d-* ─► opd3d.dll ◄─ (forwards) d3d9, d3d10, d3d10_1, d3d10core, d3d11, d3d12, dxgi, d3dcompiler_47
+```
+
+#### What the layer gains (`gpu/types`; piece 7, made to work by 9 to 11)
+
+```rust
+/// Patches: 1 to 32 points each.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Topology { Points, Lines, LineStrip, Triangles, TriangleStrip, TriangleFan, LinesAdjacent, LineStripAdjacent, TrianglesAdjacent, TriangleStripAdjacent, Patches(u8) }
+
+/// `GraphicsDesc::middle: Option<Middle>`: what lies between the vertices
+/// and the rasterizer.
+#[derive(Clone, Default)]
+pub struct Middle {
+    pub hull: Option<[Arc<Shader>; 2]>, // once a point (Shape::Hull), once a patch (Shape::Patch)
+    pub domain: Option<Arc<Shader>>,
+    pub geometry: Option<Arc<Shader>>,
+    pub out: Option<StreamOut>, // of the last of these stages, or of the vertices
+}
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct StreamOut {
+    pub entries: Vec<OutEntry>, // at most 128
+    pub strides: [u32; 4], // bytes; 0: no such buffer
+    pub drawn: Option<u8>, // the stream that is rasterized; None: none is
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct OutEntry { pub stream: u8, pub from: Option<u32>, pub first: u8, pub count: u8, pub buffer: u8 } // from: a slot; None: `count` words stay as they are
+
+#[derive(Clone)]
+pub struct Output { pub buffer: Buffer, pub filled: Buffer } // filled: a u64, the bytes written so far; draws read it and add to it
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ClearValue { Float([f32; 4]), Bits([u32; 4]) } // Bits: the low bits of each channel, unconverted
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResolveHow { Average, Min, Max, First }
+
+/// What `Command` gains.
+#[derive(Clone)]
+pub enum Command {
+    /// In place of the pipeline's, of the same kind (points, lines,
+    /// triangles, patches of the same size), until the next Pipeline.
+    Topology(Topology),
+    Outputs([Option<Output>; 4]),
+    /// As many vertices as `filled` bytes hold at `stride`.
+    DrawFilled { filled: Buffer, stride: u32 },
+    ClearStorage { view: ViewDesc, value: ClearValue, areas: Vec<[i32; 4]> },
+    ResolveArea { from: Part, area: Area, to: Part, at: [u32; 2], format: Format, how: ResolveHow },
+}
+/// `QueryKind` gains `Output(stream)`: two u64, primitives written and needed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueryKind { Samples, AnySample, Time, Statistics, Output(u8) }
+
+/// A shader as a back end compiled it, with no state in it.
+pub trait Code: Send + Sync { fn any(&self) -> &dyn core::any::Any; }
+/// The codes of a description's shaders, in its order.
+pub struct Codes<'a> {
+    pub vertex: &'a Arc<dyn Code>,
+    pub hull: Option<[&'a Arc<dyn Code>; 2]>,
+    pub domain: Option<&'a Arc<dyn Code>>,
+    pub geometry: Option<&'a Arc<dyn Code>>,
+    pub pixel: Option<&'a Arc<dyn Code>>,
+}
+/// What `Backend` gains, in place of `graphics` and `compute`.
+pub trait Backend: Send + Sync {
+    /// The slow part. Any thread.
+    fn code(&self, shader: &Arc<Shader>) -> Result<Arc<dyn Code>, Error>;
+    /// Microseconds, where the codes need nothing of the state.
+    fn graphics(&self, desc: &GraphicsDesc, codes: &Codes) -> Result<Arc<dyn Pipeline>, Error>;
+    fn compute(&self, desc: &ComputeDesc, code: &Arc<dyn Code>) -> Result<Arc<dyn Pipeline>, Error>;
+}
+```
+
+#### What a running shader gains (`gpu/shader/src/run.rs`; piece 7, made to work by 8, 10, 11)
+
+```rust
+/// New fields of `Call`, behind the others.
+#[repr(C)]
+pub struct CallMore {
+    pub vertices: *const Lanes, // Op::InputOf: (vertex * inputs.len() + slot) * 4 + component
+    pub points: *const Lanes, // Op::PointOf: the same over Shape's `points`
+    pub primitive: *const c_void, // whoever runs it: for `emit` and `at`
+    pub stop: *const AtomicU32, // not 0: every loop ends at its next turn
+}
+/// New functions of `Help`.
+#[repr(C)]
+pub struct HelpMore {
+    /// The outputs as they are become a vertex of `stream`, or its strip ends.
+    pub emit: unsafe extern "C" fn(call: *const Call, stream: u32, cut: u32, live: u32),
+    /// Op::InputAt; how: 0 centroid, 1 sample `x`, 2 offset `x`, `y`, 3 vertex `x`.
+    pub at: unsafe extern "C" fn(call: *const Call, slot: u32, component: u32, how: u32, x: *const Lanes, y: *const Lanes, live: u32, out: *mut Lanes),
+    /// Op::Samples; view null: the targets'.
+    pub samples: unsafe extern "C" fn(call: *const Call, view: *const Lanes, live: u32, out: *mut Lanes),
+}
+```
+
+#### The tessellator (`gpu/tess`, `opos-tess`; piece 11)
+
+```rust
+/// A patch cut up: points in the domain, and the primitives between them.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Cut { pub points: Vec<[f32; 2]>, pub indices: Vec<u32> } // indices: 1, 2 or 3 a primitive
+/// Factors as the hull shader gave them. The same points in the same order
+/// as WARP. An *edge* of 0 or less, or no number, gives nothing; the inside of a
+/// quad may be negative. Nobody holds factors to `maxtessfactor`. `into` keeps its memory.
+pub fn cut(domain: Domain, tess: &Tess, edges: [f32; 4], inside: [f32; 2], into: &mut Cut);
+```
+
+#### What the layer's library gains (`gpu/layer`; piece 9)
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Checks {
+    /// Every rule: the first mistake comes out of `finish`.
+    Full,
+    /// Only what keeps reads and writes inside memory. A command that breaks
+    /// that is left out, the rest is drawn; barriers are never refused.
+    Safe,
+}
+/// `Device` gains:
+impl Device {
+    /// Compiles ahead, on any thread. The same Arc is compiled once, by
+    /// this or by the first pipeline that names it.
+    pub fn prepare(&self, shader: &Arc<Shader>) -> Result<(), Error>;
+    pub fn list_with(&self, queue: u32, hold: Hold, checks: Checks) -> List;
+    /// A heap whose entries the layer does not know: only `Hold::Nothing`
+    /// lists use it. Written with `pack_*`, copied with memcpy.
+    pub fn plain_heap(&self, purpose: Purpose, bytes: u64) -> Result<Arc<Memory>, Error>;
+    pub fn pack_view(&self, desc: &ViewDesc) -> Result<[u8; VIEW_BYTES], Error>;
+    pub fn pack_sampler(&self, desc: &SamplerDesc) -> Result<[u8; SAMPLER_BYTES], Error>;
+}
+/// Memory in pieces of 64 KiB out of blocks, so that ten thousand textures
+/// need a few hundred handles. A piece goes back when its last Arc does.
+#[derive(Clone)] pub struct Pool { inner: Arc<Inner> }
+impl Pool {
+    pub fn new(device: &Device, block: u64) -> Pool;
+    pub fn buffer(&self, size: u64) -> Result<Buffer, Error>;
+    pub fn texture(&self, desc: &TextureDesc) -> Result<Texture, Error>;
+    /// Gives empty blocks back. (used, taken from the system)
+    pub fn trim(&self) -> (u64, u64);
+}
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Shown { pub serial: u64, pub frame: u64, pub time: u64 } // the last picture that came to the screen; QPC
+/// `Chain` gains:
+impl Chain {
+    /// Presents that do not wait: at most 4.
+    pub fn room(&self) -> u32;
+    pub fn shown(&self) -> Result<Shown, Error>;
+    /// The fence that counts pictures that left the screen.
+    pub fn released(&self) -> &Fence;
+    pub fn present_part(&mut self, buffer: u32, ready: (&Fence, u64), interval: u32, damage: &[[i32; 4]]) -> Result<(), Error>;
+}
+```
+
+#### COM tables (`win/d3d/abi`, `opos-d3d-abi`; piece 7)
+
+`interface!` makes a module for each interface. Written and tried before
+the plan: Microsoft's own `d3d11.h` called an object made with it.
+
+```rust
+/// What a method nobody wrote gives back: E_NOTIMPL, 0, null or nothing.
+pub trait Stub { const VALUE: Self; }
+/// One line in the debug output, once for each name.
+pub fn stub(name: &'static str);
+pub struct Slot { pub name: &'static str, pub slot: usize } // compared with the SDK's headers
+/// An object that programs hold. `refs` is what they see; `holds` is what
+/// keeps it alive besides: a context it is bound to, a view of it.
+#[repr(C)]
+pub struct Counts { pub refs: AtomicU32, pub holds: AtomicU32 }
+pub trait Object: Sized + 'static {
+    fn counts(&self) -> &Counts;
+    fn query(&self, iid: &Guid) -> Option<*mut c_void>;
+    /// The program's count reached 0, or left it again.
+    fn released(&self) {}
+    fn taken(&self) {}
+}
+/// A hold on an object; `Clone` and `Drop` count.
+pub struct Held<T: Object>(NonNull<T>);
+//  interface! { ID3D11Buffer: ID3D11Resource = guid("48570b85-d1ee-4fcd-a250-eb350722b037"); {
+//      fn GetDesc(out: *mut D3D11_BUFFER_DESC);
+//  } }
+//  gives ID3D11Buffer::{Table, Methods, IIDS, SLOTS, Of<T>::TABLE}
+```
+
+#### What the runtimes share (`win/d3d/common`, `opos-d3d-common`; piece 12)
+
+```rust
+/// The process's one opening of an adapter, made by the first device.
+pub struct Gpu {
+    pub device: Device,
+    pub pool: Pool,
+    pub direct: Queue,
+    pub shaders: Shaders,
+    pub pipelines: Pipelines,
+    pub workers: Workers,
+}
+pub fn gpu(adapter: u32) -> Result<Arc<Gpu>, Error>;
+
+/// A shader the program gave, and what was made of it.
+pub struct Source { pub digest: [u8; 16], pub program: Program }
+pub enum Program { Dxbc(opos_dxbc::Program), Dxil(opos_dxil::Program), Sm3(opos_sm3::Program) }
+/// Translated, optimized, its constants in a buffer. Compiled by a worker.
+pub struct Ready { pub shader: Arc<Shader>, pub patch: Option<Arc<Shader>>, pub data: Option<Buffer> }
+pub struct Shaders { list: () }
+impl Shaders {
+    /// Equal bytes give the same Arc.
+    pub fn source(&self, kind: Class, bytes: &[u8]) -> Result<Arc<Source>, Refused>;
+    /// `key`: `Places` and, for Direct3D 9, the states in the shader. Begins the
+    /// work on a worker unless it is there.
+    pub fn begin(&self, source: &Arc<Source>, key: &Key) -> Arc<Pending>;
+}
+pub enum Class { Dxbc, Dxil, Sm3 }
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Key { pub bindings: Arc<[Binding]>, pub zero: Option<u32>, pub data: Option<u32>, pub state: Arc<[u32]> }
+pub struct Pending { state: () }
+impl Pending { pub fn wait(&self) -> Result<Arc<Ready>, Refused>; }
+
+/// For Direct3D 10 to 12. Drops outputs nobody reads, gives 0 for what is missing, packs the
+/// rest into the rasterizer's 32 slots. `primitive`: the slot where a
+/// geometry shader writes SV_PrimitiveID, which `to` then reads, flat.
+pub fn link(from: &Shader, to: &Shader, primitive: Option<u32>) -> (Shader, Shader);
+
+/// Everything that chooses a pipeline, equal bit for bit.
+pub struct Pipelines { list: () }
+impl Pipelines { pub fn get(&self, device: &Device, desc: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error>; }
+
+/// Threads for translating and compiling, below the program's own.
+pub struct Workers { list: () }
+impl Workers { pub fn run(&self, work: Box<dyn FnOnce() + Send>); }
+
+/// Memory written once and read by the GPU soon after.
+pub struct Ring { blocks: () }
+pub struct Slice { pub cpu: *mut u8, pub buffer: Buffer }
+impl Ring {
+    pub fn new(pool: &Pool, block: u64) -> Ring;
+    pub fn take(&mut self, size: u64, align: u64) -> Result<Slice, Error>;
+    /// What was taken since the last call is free once `done` is reached.
+    pub fn close(&mut self, done: u64);
+    pub fn reached(&mut self, value: u64);
+}
+
+/// Writes the barriers of a context that has none (Direct3D 9 to 11).
+pub struct Tracker { list: () }
+impl Tracker {
+    pub fn texture(&mut self, list: &mut List, texture: &Texture, mips: [u32; 2], layers: [u32; 2], to: Use);
+    pub fn buffer(&mut self, list: &mut List, buffer: &Buffer, to: Use);
+    /// Between two uses as storage; a program may ask for none.
+    pub fn storage(&mut self, list: &mut List);
+    pub fn submitted(&mut self);
+}
+```
+
+#### Between DXGI and a device (`win/d3d/dxgi`, `opos-d3d-dxgi`; piece 13)
+
+```rust
+/// What a swap chain asks of the device (or queue) it was made with.
+pub trait Draws: Send + Sync {
+    fn gpu(&self) -> &Arc<Gpu>;
+    /// Makes the program's objects of the back buffers: all of them with
+    /// Direct3D 12, else one whose picture changes behind it.
+    fn buffers(&self, textures: &[Texture], desc: &ChainDesc) -> Result<Vec<Box<dyn BackBuffer>>, i32>;
+    /// Submits what was drawn so far, then `last` (a copy into the chain's
+    /// picture, say). Returns the point after it.
+    fn finish(&self, last: &mut dyn FnMut(&mut List)) -> Result<(Fence, u64), i32>;
+    fn removed(&self) -> i32; // S_OK, or DXGI's reason
+}
+pub trait BackBuffer: Send + Sync {
+    fn query(&self, iid: &Guid) -> Option<*mut c_void>;
+    /// Nobody but the chain holds it or a view of it.
+    fn free(&self) -> bool;
+    /// From now on it is this picture (Direct3D 11's buffer 0).
+    fn show(&self, texture: &Texture);
+    /// Takes it out of the output merger, as a flip does.
+    fn unbind(&self);
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ChainDesc { pub width: u32, pub height: u32, pub format: Format, pub buffers: u32, pub samples: u32, pub usage: u32, pub flags: u32, pub model: Model }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Model { Discard, Sequential, FlipSequential, FlipDiscard }
+/// Direct3D 9's chains, and DXGI's.
+pub fn chain(draws: Arc<dyn Draws>, window: usize, desc: &ChainDesc) -> Result<Box<dyn Presents>, i32>;
+pub trait Presents: Send {
+    fn present(&mut self, interval: u32, flags: u32, damage: &[[i32; 4]]) -> i32;
+    fn resize(&mut self, desc: &ChainDesc) -> i32;
+    fn shown(&self) -> Result<Shown, i32>;
+}
+```
+
+#### The HLSL compiler (`win/d3d/hlsl`, `opos-hlsl`; pieces 21 and 22)
+
+```rust
+pub struct Input<'a> {
+    pub source: &'a [u8],
+    pub name: &'a str,
+    pub defines: &'a [(&'a str, &'a str)],
+    pub include: &'a mut dyn FnMut(&str, bool) -> Option<Vec<u8>>, // bool: "..." rather than <...>
+    pub entry: &'a str,
+    pub profile: &'a str,
+    pub flags: u32, // D3DCOMPILE_*
+}
+pub struct Output { pub container: Option<Vec<u8>>, pub messages: String } // messages: as fxc writes them
+/// Checked, with every name resolved, every call inline: the front (21)
+/// makes it, the writer of DXBC (22) reads it.
+pub struct Unit { pub shader: opos_gputypes::shader::Shader, pub facts: Facts, pub constants: Vec<ConstantBuffer> }
+pub struct ConstantBuffer { pub name: String, pub register: u32, pub bytes: u32, pub variables: Vec<Variable> }
+pub struct Variable { pub name: String, pub offset: u32, pub bytes: u32, pub kind: VariableKind, pub default: Vec<u8>, pub used: bool }
+#[derive(Clone, PartialEq, Debug)]
+pub struct VariableKind { pub class: u32, pub number: u32, pub rows: u32, pub columns: u32, pub elements: u32, pub members: Vec<(String, u32, VariableKind)> } // D3D_SHADER_VARIABLE_CLASS and _TYPE; members: offset
+pub fn preprocess(input: &mut Input) -> Result<Vec<u8>, String>;
+pub fn read(input: &mut Input) -> Result<(Unit, String), String>;
+pub fn write(unit: &Unit) -> Result<Vec<u8>, String>;
+pub fn compile(input: &mut Input) -> Output;
+```
+
+### What tests it (Phase 9)
+
+| Where | What |
+| --- | --- |
+| `cargo test` | translators against WARP's results of the same bytecode; tessellator, geometry and stream output against tables from WARP; the compiler's DXBC run on WARP; every runtime over the `null` back end; slots against the table of the SDK |
+| `cargo xtask d3d` | every program of `win/tests/d3d` three times: on Windows with Microsoft's DLLs (WARP; the reference device for 9), on Windows with ours beside it, and, as the step `d3d`, in OpOS |
+| step `d3d` | a share of them in QEMU (all with `OPOS_D3D=all`): pictures of at most 256x256, few draws |
+| `cargo xtask d3d-check` | slots, IIDs, structures against the SDK's headers, where the host has them |
+| `gpu/tests/games` | complete programs of our own, one for each API |
+
+* **A program prints and draws.** `win/tests/d3d/helpers/judge.h` makes the
+  device (never the PC's card: anything but WARP or the reference device ends
+  the program), prints results, and saves pictures with a name. Lines must
+  be equal; a picture within one step of 255 in each channel unless its
+  program says more, and why, as scenes do.
+* **References are made on the host** and kept in `build`, as for the C
+  programs; the shaders are compiled there by the SDK's `fxc` and `dxc`.
+  Nothing of Microsoft's is committed.
+* **The three runs share the work:** the second finds nearly every fault in
+  seconds, the third shows that it is true in OpOS too: windows, threads,
+  the loader, chains.
+* **Checks that wait** stay in `xtask/src/gpu/waits.rs`. Phase 9's pieces count
+  from 101 there: piece 8 is `waits: 108`.
+
+**Promises that are easy to forget**, and who tests them:
+
+| Promise | Piece |
+| --- | --- |
+| A mod's `dxgi.dll` beside the game that loads the system's | 6, 13 |
+| Two devices in a process share one crew, one cache | 12 |
+| A bound texture lives on after the last Release, and Get gives it back | 14, 16 |
+| Present unbinds a flip chain's buffer, and only that | 13, 15 |
+| ResizeBuffers with a view still held | 13 |
+| WRITE_DISCARD while eight draws still read | 15 |
+| A barrier that is missing or wrong in Direct3D 12 draws anyway | 19 |
+| Fences that go down; a wait before the signal | 18 |
+| An endless shader ends that device, not the desktop | 8, 9 |
+| A wave operation inside a loop that lanes leave one by one | 8 |
+| Threads that record while another creates and a third presents | 15, 19 |
+| Alt+Tab out of a full-screen Direct3D 9 program and back | 17, 26 |
+
+### What is measured (Phase 9)
+
+OPOS-METRIC lines without a pass mark: `d3d11_draws` and `d3d12_draws` (draws a
+second through the runtime over `null`), `d3d_shaders` (time a shader, from
+bytes to code), `d3d_map` (renamings a second), `soft_draws`, `soft_fill` and
+`soft_triangles` before and after piece 24, `tess_cut`, `hlsl_compile`,
+`d3d_latency` (from Present to the screen), pictures a second of the
+programs in `gpu/tests/games`, natively and in OpOS.
+
+### Out of scope of Phase 9, and where it goes
+
+| Left out | Why, and where |
+| --- | --- |
+| Geometry, tessellation and wave operations on Xe-LP | the driver has not run on a chip; after the first light on a real PC |
+| Ray tracing, mesh shaders, sampler feedback, variable rates, work graphs, enhanced barriers | games ask first and do without; after Phase 9, with hardware |
+| `ddraw`, Direct3D 8 and older | nobody measured imports them from x64 programs |
+| 32-bit programs | OpOS runs none; no game measured is 32-bit only |
+| Direct2D, DirectWrite, DirectComposition, D3D11On12, OpenGL, Vulkan | `opengl32` loads and says no (piece 6); no phase yet |
+| Video decoding, protected content, HDR | no phase yet |
+| Anti-cheat drivers | Phase 10, as far as a driver model can |
+| Several GPUs, sharing with another process | shared handles are refused; no game measured needs them |
+| A setting for modes on real hardware | with Phase 8's leftovers |
 
 ## Testing
 

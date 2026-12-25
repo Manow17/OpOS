@@ -2493,8 +2493,364 @@ device or display setting is changed, and no test opens a window on it.
 
 ## Phase 9: Direct3D and Game Mode
 
-Direct3D 9, then 11, then 12, translated onto the OpOS graphics layer. Game
-Mode pauses background tasks and gives the game CPU and GPU priority.
+Games draw: Direct3D 11 (with 10), 12 and 9 over the graphics layer, DXGI's
+swap chains, translators for Microsoft's shader bytecodes, an HLSL
+compiler, geometry shaders and tessellation in the software GPU, the
+functions of Windows that games import, and Game Mode.
+
+[ARCHITECTURE.md](ARCHITECTURE.md#direct3d-and-game-mode-phase-9) is the
+design the pieces follow; [what they
+share](ARCHITECTURE.md#phase-9s-interfaces) was compiled there as it stands.
+
+Four facts decided the plan ([measured](ARCHITECTURE.md#what-this-rests-on-phase-9)
+before it was written):
+
+* **None of ten installed games gets past OpOS's loader today**, whatever it
+  draws with. Piece 6 is as important as all of Direct3D.
+* **OpOS's own DLLs can run natively on the PC**, beside a test program, and
+  be compared with Microsoft's on WARP in seconds. Pictures are therefore
+  proven on the host first and in QEMU second.
+* **The software GPU lacks geometry shaders, tessellation and stream output**,
+  which feature levels 10_0 and 11_0 demand. They come early, beside the
+  runtimes.
+* **The software GPU shows that games draw rightly, not fast.** Old and small
+  games are the ones to expect at a playable rate; the real speed waits for
+  a real GPU.
+
+Each piece is one session of work and ends with its own tests passing, 0
+compiler warnings and a commit. *Side by side* names the parts its subagents
+take. *Exit* is what must pass before it is merged. *Joined* are checks that
+need other pieces too; they wait in the table as `101` and up (piece 8 is
+108) and run by themselves once what they need is merged. *Early* is a first
+part that is merged before the piece ends, because others start from it.
+Nothing is installed on the host, no setting of it changes, no test opens a
+window on it or draws with its graphics card.
+
+1. **The design and the plan.** *Done.* The section in ARCHITECTURE.md, this plan,
+   the change to the shader form.
+2. **Direct3D 10 and 11's shaders.** *Running.* `opos-dxcontainer`: the
+   container, its checksum, its signatures. `opos-dxbc`: shader models 4.0 to
+   5.1 with all six stages, into the form.
+   *Exit:* host tests: the same bytecode on WARP and in the interpreter, exact
+   operations bit for bit; mutated containers give errors, no panic.
+   *Joined* (8, 10, 11): what `plain` refuses today.
+3. **Direct3D 12's shaders.** *Running.* `opos-dxil`: LLVM's bitcode as DXIL uses
+   it, its flow made structured, its operations up to model 6.6.
+   *Exit* and *Joined* as 2.
+4. **Direct3D 9's shaders and fixed functions.** *Running.* `opos-sm3`: models 1.1
+   to 3.0, and shaders written for the fixed functions' states.
+   *Exit:* against the reference device's pictures and numbers.
+5. **Game Mode and full-screen pictures.** *Running.* The kernel's part, the
+   screen reading a program's picture, chains in windows inside windows,
+   `gamemode.dll`, Settings' page.
+6. **What games ask of Windows.** *Running.* Sixteen DLLs and the functions games
+   import, by how many games need them. Of these the Direct3D pieces wait for:
+   `EnumDisplayMonitors`, `MonitorFrom*`, `GetMonitorInfo`; a second DLL of
+   the same base name from another folder; the eight functions of Microsoft's
+   `d3dcompiler_47` and the C++ names of msvcrt for `d3dx*`.
+7. **The ground.** The definitions of "Phase 9's interfaces" in files of
+   their own, refusing honestly; every new crate as an empty one that builds,
+   with all its dependencies; the shared lists below. `win/d3d/abi`:
+   `interface!`, all interfaces, structures and constants of DXGI and
+   Direct3D 9 to 12 that games use (about 900 methods), and `cargo xtask
+   d3d-check`. `opd3d.dll`, which refuses, and the DLLs that forward to it.
+   The harness: `cargo xtask d3d` with its three runs, `judge.h`, the step
+   `d3d`, one program for each API that finds "not supported". The table of
+   waits counts from 101.
+   *Side by side:* DXGI's and Direct3D 9's tables; 10, 11 and 12's; crates,
+   DLLs and lists; the harness.
+   *Exit:* every slot, IID and structure agrees with the headers; the
+   document's definitions are the tree's (the test reads this section too);
+   a program finds our DLLs beside it on Windows and in OpOS; a program that
+   picks the PC's card is stopped; the whole suite passes; no behaviour changes.
+   *Early* (within the first two hours): crates, lists and definitions,
+   before the tables are full.
+8. **The form's new words run.** The interpreter, the passes, the x86-64 compiler and
+   the software GPU's compute and pixel shaders run `Ballot`, `ReadLane`, lane
+   numbers, `InputAt`, `Samples`, the least mip, 64-bit atomics, the stencil
+   reference, barycentrics, and stop at `Call::stop`. `InputOf`, `PointOf`
+   and `Emit` in the interpreter and the compiler, over a harness of their own.
+   Each operation that works leaves the refusals that hold it back today:
+   `plain`, `interpret`, `optimize` and `opos-soft`'s `program`. Two small
+   additions to the form, both for DXIL: `LodOf` with slopes given, in every
+   stage, and slot 43 for the second kind of barycentrics.
+   *Side by side:* the interpreter and random shaders; the passes; the
+   compiler; pixel shaders.
+   *Exit:* random shaders with the new words give the same bits in the
+   interpreter and compiled; wave operations inside loops that lanes leave
+   one by one against WARP; no pass moves a Ballot over a branch (a test
+   that fails when it may); an endless shader ends within 3 s, that device
+   lost, a second one drawing on.
+9. **The layer grows.** `prepare` and `Backend::code`; pools; plain heaps, `pack_*`;
+   `Checks::Safe`; topology as a command; `ClearStorage`, `ResolveArea`,
+   up to 16 pictures in a chain; one crew for a process; draws without
+   targets sized by their viewport. The back ends `null`, software and Xe
+   follow (Xe refuses what it lacks).
+   *Side by side:* codes and pipelines; pool and heaps; safe lists; the
+   commands in the software GPU.
+   *Exit:* host tests: each new command against a plain reference; 10,000
+   textures from less than 500 handles; a pipeline from codes that are there
+   in under 20 µs; 100,000 descriptors copied in under 5 ms; random lists with
+   `Safe` never write outside memory (guard pages) and never fail; all
+   reference pictures of Phase 8 untouched.
+10. **Geometry shaders and stream output.** In `opos-raster` and `opos-soft`:
+    adjacency, instances, up to four streams, layers and viewports from any
+    stage, outputs with their queries, `DrawFilled`, forced sample counts.
+    *Side by side:* fetching and gathering; running and assembling; stream
+    output; scenes for WARP.
+    *Exit:* new scenes agree with WARP; stream output is WARP's bytes; the
+    same bytes and pictures with 1 and 28 threads; full buffers cut whole
+    primitives. *Joined* (8): with compiled code.
+11. **Tessellation.** `opos-tess`, written from the functional specification and
+    measured through WARP's stream output (first, alone); then hull and domain
+    shaders in `gpu/raster/src/patch.rs`, once 10 is merged.
+    *Side by side:* triangles; quads; lines; the stages.
+    *Exit:* for every partition, domain and winding, 10,000 sets of factors
+    (all special values among them): WARP's points and WARP's order. *Joined*
+    (8, 10): scenes with patches agree with WARP.
+12. **What the runtimes share.** `opos-d3d-common`: the process's GPU, shaders
+    from bytes to code on workers, pipelines by key, rings, barriers, the
+    table of formats, linking of stages, `blit.rs` (mips, clears, stretched and
+    converting copies, resolves), counts, private data.
+    *Side by side:* shaders and pipelines; rings and barriers; formats; blits.
+    *Exit:* host tests: random uses of random resources give lists that
+    `Checks::Full` accepts; two devices share one crew; each blit against a
+    plain reference; formats' answers equal WARP's wherever the layer has
+    the format.
+    *Early:* `gpu()`, `Shaders`, `Ring`, `Tracker`, formats.
+13. **DXGI.** `opos-d3d-dxgi`: factories, adapters, outputs and modes, swap
+    chains of every kind over `Draws`, latency, resizing, full screen, damage,
+    statistics.
+    *Side by side:* factories and outputs; flip chains; the older kinds; full
+    screen and window messages.
+    *Exit:* C++ programs: every measured answer of creation, Present and
+    ResizeBuffers, over a small `Draws` made for tests; chains made, sized and
+    dropped 1,000 times leak nothing. *Joined* (15, 19, 23): the same with real
+    devices; frame statistics; a proxy `dxgi.dll` (6).
+14. **Direct3D 11: the device and its objects.** Creation and feature levels,
+    buffers, textures, views, states, shaders, input layouts, queries' objects;
+    every check of a description; CheckFeatureSupport and CheckFormatSupport.
+    *Side by side:* resources; views and formats; states and shaders;
+    creation and capabilities.
+    *Exit:* C++ programs print the same as on WARP for every description in
+    the measurements' lists; counts, private data and equal states too.
+    *Early:* the objects' fields, before their checks.
+15. **Direct3D 11: contexts.** State with `Get`, hazards, binding, draws, Map,
+    copies, clears, queries, predication, deferred contexts, command lists,
+    the multithread lock, DeviceContextState.
+    *Side by side:* state and hazards; binding and draws; Map, copies and
+    renaming; queries and deferred contexts.
+    *Exit:* C++ programs with some 150 pictures, one step from WARP's; random
+    sequences of state calls print the same `Get`s; three threads that
+    record, create and present for a minute. *Joined* (8, 10, 11): shaders of
+    every stage.
+16. **Direct3D 9: the device and its objects.** Creation, capabilities, formats,
+    pools and Lock, surfaces, StretchRect and its kin, Reset, state blocks,
+    references, 9Ex, D3DPERF.
+    *Side by side:* creation and Reset; textures and pools; buffers and
+    copies; states and blocks.
+    *Exit:* C++ programs print what the reference device answers, in every
+    line of the measurements. *Early:* the objects' fields.
+17. **Direct3D 9: drawing.** States into pipelines, shader keys and constants;
+    fixed functions; streams and instancing; sprites; depth bias; half a
+    pixel; sRGB; Present, lost devices, gamma.
+    *Side by side:* states and keys; fixed functions; geometry and streams;
+    presenting.
+    *Exit:* some 150 pictures against the reference device, or against the
+    same picture drawn by Direct3D 11 on WARP where that device cannot judge.
+    *Joined* (4, 10, 13): fill mode POINT; full screen lost and found.
+18. **Direct3D 12: the device and its objects.** Creation, capabilities, heaps,
+    resources, descriptors, root signatures (text and bytes), pipelines and
+    their library, queues, fences, query heaps, removal.
+    *Side by side:* resources and heaps; descriptors and root signatures;
+    pipelines; queues and fences.
+    *Exit:* C++ programs print what WARP answers, each of the four kinds of
+    error in its place; fences that go down; waits before signals. *Early:*
+    the objects' fields.
+19. **Direct3D 12: command lists.** Every command, bundles, barriers, render passes,
+    ExecuteIndirect, queries, predication; many threads.
+    *Side by side:* draws and binding; copies, clears and resolves; barriers and
+    bundles; indirect draws and queries.
+    *Exit:* some 150 pictures against WARP; lists with wrong and missing
+    barriers draw what WARP draws; 16 threads record while a queue runs;
+    20,000 draws a second natively through the runtime over `null`, one
+    thread. *Joined* (3, 8, 10, 11).
+20. **Direct3D 10 and 10.1**, and 11's higher levels: the older tables over 11's
+    objects, `D3D10CreateDevice*`, blobs, 11_1's logic operations and forced
+    sample counts, 11.1 to 11.4's interfaces.
+    *Side by side:* 10's device; 10.1; 11.1 and later.
+    *Exit:* 60 pictures and every answer against WARP.
+21. **HLSL, the front.** `opos-hlsl`: preprocessor, parser, types and overloads,
+    intrinsics, inlining, unrolling, the shader form, constant buffers,
+    messages.
+    *Side by side:* preprocessor and parser; types and overloads; intrinsics;
+    flow, inlining and the form.
+    *Exit:* some 400 shaders of our own (among them all of the programs') run
+    in the interpreter as `fxc`'s bytes do on WARP; the usual hundred mistakes
+    give fxc's number and place; mutated sources give errors within the
+    limits. *Early:* `Unit`.
+22. **HLSL, the writer, and `d3dcompiler_47.dll`.** DXBC from the form:
+    registers, operations, signatures, reflection data; blobs, parts,
+    stripping, `D3DReflect`, disassembly.
+    *Side by side:* blobs and reflection (first: they need no compiler);
+    registers and allocation; operations; disassembly.
+    *Exit:* reflection of the SDK compiler's bytes says what Microsoft's
+    says; what `opos-dxbc` reads back from the writer gives the same results
+    for random shaders. *Joined* (2, 21): every shader of 21, compiled by us,
+    is accepted by WARP and gives fxc's results there.
+23. **What DXGI needs of chains.** After 5. In the kernel and the compositor: when
+    a picture was shown (CHAIN_STATE), an event for room in the queue, 16
+    pictures, formats 24 and 10 shown, no scaling and scaling in proportion.
+    *Side by side:* the kernel; the compositor's two renderers.
+    *Exit:* kernel tests, hostile numbers too; reference pictures of both
+    formats in both renderers; the 128 old ones untouched.
+24. **The software GPU, faster.** After 8, 9 and 10. Draws of one pipeline and target binned
+    together; views and samplers unpacked once a draw; vertices fetched eight
+    at a time; a coarse depth; bilinear samples in compiled code.
+    *Side by side:* draws; views and samples; depth.
+    *Exit:* the same pictures bit for bit as before, with 1 and 28 threads;
+    `soft_fill` with a texture and `soft_draws` at least three times
+    today's, measured in turn A B B A; what does not pay is left out.
+25. **Level 12_0.** After 19. Tiled resources (tiles of 64 KiB, mapped page by page,
+    linear inside), min/max filters, typed loads, `CheckAccessFullyMapped`,
+    UpdateTileMappings in Direct3D 11.2 and 12, on the software GPU.
+    *Side by side:* memory and mappings; texture layouts and sampling; the runtimes.
+    *Exit:* pictures and answers against WARP; a tile that is not mapped
+    reads 0 and faults nothing.
+26. **Complete programs.** In `gpu/tests/games`, written as games are, each with a
+    window, full screen, Alt+Tab, sizing, sound and input, and a mode without a
+    window for the host:
+    *a dungeon* (Direct3D 9: fixed functions and shader model 2, managed
+    textures, sprites, a device lost and reset);
+    *a valley* (Direct3D 11: tessellated land, shadows, deferred lights,
+    particles by geometry shader and stream output, effects by compute,
+    shaders loaded on threads, an overlay that compiles HLSL at the start);
+    *a city* (Direct3D 12: lists on eight threads, bindless textures,
+    ExecuteIndirect, a compute queue beside, a loading thread with a copy queue).
+    Every check that still waits, now run; long runs; Game Mode with all three.
+    *Side by side:* one program each; the long runs.
+    *Exit:* the phase's exit criteria, `OPOS-WAITS` nowhere.
+27. **The review of the phase.** A correctness review by those who did not write
+    it, a longer campaign of the fuzz targets, figures from a quiet PC (A B B A,
+    system calls' too). Every finding fixed with a test that fails first, or
+    listed in STATUS.md. It reads while 26 works and fixes after it.
+    *Side by side:* one reviewer for each part of the design.
+
+**Order.** Six sessions at a time. When one ends, the next in this list
+starts whose needs are merged ("early" parts count):
+
+| When | Runs | Needs |
+| --- | --- | --- |
+| now | 2, 3, 4, 5, 6 and **7** | the shader form's change in main |
+| first free places | **12, 9, 8** in this order | 7 (its early part) |
+| then | **10, 14, 13, 21** | 7; 12's early part for 14 and 13 |
+| then | **15, 18, 16, 22, 11** | 14's early part for 15; 12 for 18 and 16; 21's early part for the writer in 22 |
+| then | **19, 17, 23** | 18's and 16's early parts; 4; 5 |
+| then | **24, 20, 25** | 24: 8 to 10; 20: 15; 25: 19 |
+| last | **26**, then **27** beside it | 26: 15, 17, 19, 22 |
+
+The longest chain is 7, 12, 14, 15, 20 or 26: who is on it goes first. 13 is on
+no longer chain than 15's joined checks. 8, 9, 10, 11, 21 and 22 depend on no
+runtime and fill any gap. **What can be cut first** if the phase must end
+early: 25, then 20, then 24; nothing depends on them.
+
+**Whose file it is**
+
+| Piece | Files |
+| --- | --- |
+| 1 | `docs/ROADMAP.md`, `docs/ARCHITECTURE.md` until this plan is merged, then the coordinator's |
+| 2 | `gpu/d3d/container`, `gpu/d3d/dxbc` |
+| 3 | `gpu/d3d/dxil` |
+| 4 | `gpu/d3d/sm3` |
+| 5 | `kernel/src/sched/favour.rs`, `kernel/src/gui/gamemode.rs`, `kernel/src/gpu/{queue,chain}.rs` and `chain/`, `win/abi/src/gpu.rs`, `win/gamemode`, `desktop/gfx/src/scene.rs`, `desktop/compositor/src/chains.rs` |
+| 6 | every DLL of `win/` but those of 7, `win/ntdll/src/ldr.rs` |
+| 7 | the shared lists, `win/d3d/abi`, `win/d3d/core`, `win/d3d/dll/*`, `xtask/src/d3d/`, `xtask/src/gpu/waits.rs`, `xtask/src/definitions.rs`, `win/tests/d3d/helpers`, `gpu/types` and `gpu/shader/src/run.rs` |
+| 8 | `gpu/shader`, `gpu/shader-passes`, `gpu/jit`, `gpu/raster/src/pixel.rs`, `gpu/soft/src/compute.rs` |
+| 9 | `gpu/layer`, `gpu/soft` but `compute.rs`, `gpu/texture`, `gpu/xe/user`, `desktop/crew` |
+| 10 | `gpu/raster` but `pixel.rs` and `patch.rs`, `gpu/scenes` |
+| 11 | `gpu/tess`, `gpu/raster/src/patch.rs` |
+| 12 | `win/d3d/common` |
+| 13 | `win/d3d/dxgi`, `win/tests/d3d/dxgi` |
+| 14 | `win/d3d/d3d11` but `context/` and `ten/`, `win/tests/d3d/d3d11/objects` |
+| 15 | `win/d3d/d3d11/src/context/`, `win/tests/d3d/d3d11/draws` |
+| 16 | `win/d3d/d3d9` but `draw/`, `win/tests/d3d/d3d9/objects` |
+| 17 | `win/d3d/d3d9/src/draw/`, `win/tests/d3d/d3d9/draws` |
+| 18 | `win/d3d/d3d12` but `list/`, `win/tests/d3d/d3d12/objects` |
+| 19 | `win/d3d/d3d12/src/list/`, `win/tests/d3d/d3d12/draws` |
+| 20 | `win/d3d/d3d11/src/ten/`, `win/tests/d3d/d3d10`; `win/d3d/d3d11` once 14 and 15 are merged |
+| 21 | `win/d3d/hlsl` but `write/`, `win/tests/d3d/hlsl` |
+| 22 | `win/d3d/hlsl/src/write/`, `win/d3d/compiler`, `win/tests/d3d/compiler` |
+| 23 | 5's kernel and compositor files, once 5 is merged; `desktop/render-gpu` |
+| 24 | `gpu/raster`, `gpu/soft`, `gpu/texture`, `gpu/jit`, once 8 to 11 are merged |
+| 25 | `gpu/texture`, `gpu/layer`, and the tiled parts of 11 and 12 in files of their own |
+| 26 | `gpu/tests/games` |
+| 27 | whatever a finding touches |
+
+* **Shared lists, all filled in by piece 7:** `Cargo.toml`'s members and every
+  new crate's dependencies; `SYSTEM_DLLS`, `HOST_TESTS`, the steps and commands
+  of `xtask`; `mod dll` in `win/abi` with the bases; `CHECKS` and `MERGED` in
+  `waits.rs`; `mod` lines of every crate that two pieces write (`draw`,
+  `context`, `list`, `ten`, `write`, `patch`); one file a piece in `net/fuzz`
+  (containers, DXBC, DXIL, tokens of 9, root signatures, HLSL).
+  5 and 6 add their own lines at the end, as they do now.
+* **Nobody fixes another's file**, as in Phase 8: who finds a fault writes two
+  lines to its owner or the coordinator and goes on.
+* **`gpu/types` and `run.rs`** are 7's until it ends, then the coordinator's:
+  the lines wanted, before the change. Who may change a shared definition
+  changes exactly its lines in ARCHITECTURE.md in the same commit, since a test
+  compares the two.
+* **Early parts** are merged by the coordinator as they are; their author
+  goes on in the same branch with main merged in.
+* **Documents:** no piece edits STATUS.md, ROADMAP.md or ARCHITECTURE.md; the
+  text goes into the commit message.
+
+**Leftovers of Phase 8** (STATUS.md):
+
+| Leftover | Here? |
+| --- | --- |
+| Endless shaders on the software GPU are never stopped | 8 and 9 |
+| Chains in windows inside windows; formats 24 and 10 not shown; full-screen pictures composed | 5; 23; 5 |
+| `GetMonitorInfo`, `EnumDisplayMonitors`, `MonitorFrom*`; `CreateWindow` ignores WS_MAXIMIZE | 6 |
+| No coarse depth, one draw at a time | 24 |
+| Alpha to coverage without dither; samples exactly between texels not compared | 17 looks at both, since Direct3D 9 games depend on them |
+| Xe-LP: 64-bit floats, rare cases, one mode, nothing run on a chip | Not here |
+
+**Decisions for the project's owner.** Work goes on with the defaults.
+
+| Question | Default |
+| --- | --- |
+| An HLSL compiler of our own (21, 22)? Programs may bring Microsoft's `d3dcompiler_47.dll`; one of ten games measured imports Windows's own. | Yes. It fills two places that would otherwise wait, and nothing depends on it but the overlay in 26. |
+| Direct3D's level 12_0 (25), on the software GPU only? | Yes, late, and the first to be cut. |
+| `d3dx9_*`, `d3dx10_*`, `d3dx11_*`? | Not written: they are no part of Windows, and the programs' own copies run. |
+| The software GPU shown to games as an ordinary graphics card, so that they start? | Yes, under its own name; `EnumWarpAdapter` says "software". |
+| Geometry and tessellation for Xe-LP? | Not before the driver has run on a chip (Phase 8, piece 27). |
+| Starting games installed on this PC inside OpOS, as a trial? | No, until the owner says so: their import tables were read, nothing else. They are other people's programs, some with anti-cheat, and QEMU shows a picture in minutes, not seconds. |
+| Pausing background programs in Game Mode, as the first roadmap said? | No: they run below the game and are never stopped. A paused download or voice call would be a fault. |
+| Real tearing (ALLOW_TEARING)? | No: the newest picture at the next vertical blank. |
+
+*Exit criteria:*
+- The programs of `win/tests/d3d` print the same with Microsoft's DLLs and with
+  ours, natively and in OpOS, and every picture is within its tolerance.
+- The three programs of piece 26 run in OpOS in a window and in full screen,
+  are sized, left with Alt+Tab, and end without a leak; the same pictures
+  come out natively, with ours and with Microsoft's DLLs.
+- Every shader stage of models 1.1 to 6.6 that the capabilities promise runs;
+  what they do not promise is refused by name.
+- No capability is claimed that a test does not use.
+- A program that hangs its GPU, crashes in a shader or gives damaged
+  bytecode loses its own device or itself; the desktop and a second drawing
+  program go on.
+- Game Mode: a program in front keeps its pictures a second while another
+  uses every processor (within a tenth of its rate alone), the other one
+  still moves on, and everything is as before once the game has left.
+- Our compiler's bytes run on WARP and give `fxc`'s results.
+- Damaged containers, bitcode, tokens, root signatures and HLSL give errors
+  without a panic, a hang or an allocation beyond the limits.
+- STATUS.md names which of ten installed games' import tables load completely
+  and what each other one still lacks.
+- OPOS-METRIC figures are reported, without a pass mark but where a piece
+  names one.
+- Every review finding is fixed or listed in STATUS.md.
 
 ## Phase 10: NT driver model
 
