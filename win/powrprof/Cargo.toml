@@ -1,0 +1,18 @@
+[package]
+name = "opos-powrprof"
+description = "OpOS powrprof.dll: what the machine runs on"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "powrprof"
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[dependencies]
+opos-dllrt = { path = "../dllrt" }
+opos-dllmem = { path = "../dllmem" }
+opos-shelltext = { path = "../shlwapi/core" }

@@ -1,0 +1,18 @@
+[package]
+name = "opos-sspicli"
+description = "OpOS sspicli.dll: security packages, of which there are none, and the name of the user"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "sspicli"
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[dependencies]
+opos-dllrt = { path = "../dllrt" }
+opos-dllmem = { path = "../dllmem" }
+opos-shelltext = { path = "../shlwapi/core" }
