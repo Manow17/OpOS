@@ -14,6 +14,8 @@
 //! resource's length plus 4 (elsewhere when the signature is not there:
 //! see [`ansi_place`]).
 
+pub mod make;
+
 /// The signature after the copied resource.
 pub const SIGNATURE: &[u8; 4] = b"FE2X";
 
@@ -198,5 +200,6 @@ pub fn fill(res: &[u8], out: &mut [u8], plain: bool) -> Result<(), FillError> {
     out[2..fixed_end].copy_from_slice(&res[2..fixed_end]);
     Ok(())
 }
+
 #[cfg(test)]
 mod tests;

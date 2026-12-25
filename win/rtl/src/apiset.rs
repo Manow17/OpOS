@@ -19,6 +19,24 @@ pub fn resolve(name: &str) -> Option<&'static str> {
     TABLE.iter().find(|(prefix, _)| starts(prefix)).map(|&(_, dll)| dll)
 }
 
+/// The highest level of a contract that programs find here (`-l2-1-0`).
+const LEVEL: u32 = 2;
+
+/// Whether a program that asks for API set `name` before it calls into it
+/// (IsApiSetImplemented) may do so: a complete name, extension or not, of a
+/// contract in the table.
+pub fn implemented(name: &str) -> bool {
+    let contract = match name.len().checked_sub(4).and_then(|at| name.split_at_checked(at)) {
+        Some((stem, end)) if end.eq_ignore_ascii_case(".dll") => stem,
+        _ => name,
+    };
+    let mut parts = contract.rsplit('-');
+    let (Some(patch), Some(minor), Some(level)) = (parts.next(), parts.next(), parts.next()) else { return false };
+    let number = |s: &str| s.parse::<u32>().ok();
+    let level = level.strip_prefix(['l', 'L']).and_then(number);
+    level.is_some_and(|l| l <= LEVEL) && number(minor).is_some_and(|m| m <= 9) && number(patch).is_some() && resolve(contract).is_some()
+}
+
 /// Contract prefixes (lower case) and their DLLs. Longest prefixes first
 /// where they overlap.
 const TABLE: &[(&str, &str)] = &[
@@ -43,7 +61,7 @@ const TABLE: &[(&str, &str)] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::resolve;
+    use super::{implemented, resolve};
 
     #[test]
     fn contracts_resolve_by_prefix() {
@@ -62,7 +80,18 @@ mod tests {
         }
         assert_eq!(resolve("api-ms-win-core-winrt-string-l1-1-0.dll"), Some("ole32.dll"));
         assert_eq!(resolve("api-ms-win-shcore-scaling-l1-1-1.dll"), Some("shcore.dll"));
+        assert_eq!(resolve("ext-ms-win-ntuser-window-l1-1-0.dll"), None);
         assert_eq!(resolve("kernel32.dll"), None);
         assert_eq!(resolve("api-ms-win-unknown-l1-1-0.dll"), None);
+    }
+
+    #[test]
+    fn asked_for_by_a_complete_name() {
+        for name in ["api-ms-win-core-file-l1-1-0", "api-ms-win-core-file-l1-1-0.dll", "API-MS-WIN-CORE-FILE-L1-1-0", "api-ms-win-core-winrt-l1-1-0"] {
+            assert!(implemented(name), "{name}");
+        }
+        for name in ["api-ms-win-core-file-l9-9-9", "api-ms-win-none-l1-1-0", "ext-ms-win-none-l1-1-0", "kernel32", "kernel32.dll", "", "api-ms-win-core-file-l1-1", "api-ms-win-core-file-"] {
+            assert!(!implemented(name), "{name}");
+        }
     }
 }

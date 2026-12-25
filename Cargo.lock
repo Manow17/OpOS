@@ -6,6 +6,7 @@ version = 4
 name = "opos-advapi32"
 version = "0.1.0"
 dependencies = [
+ "opos-crypto",
  "opos-dllmem",
  "opos-dllrt",
  "opos-rtl",
@@ -67,7 +68,10 @@ dependencies = [
 name = "opos-bcrypt"
 version = "0.1.0"
 dependencies = [
+ "opos-crypto",
+ "opos-dllmem",
  "opos-dllrt",
+ "opos-rtl",
 ]
 
 [[package]]
@@ -159,6 +163,7 @@ dependencies = [
 name = "opos-crypt32"
 version = "0.1.0"
 dependencies = [
+ "opos-crypto",
  "opos-dllmem",
  "opos-dllrt",
  "opos-rtl",
@@ -176,6 +181,7 @@ dependencies = [
  "opos-dllmem",
  "opos-dllrt",
  "opos-rtl",
+ "opos-shelltext",
  "opos-winabi",
 ]
 
@@ -248,9 +254,7 @@ dependencies = [
 name = "opos-dwmapi"
 version = "0.1.0"
 dependencies = [
- "opos-dllmem",
  "opos-dllrt",
- "opos-rtl",
  "opos-winabi",
 ]
 
@@ -476,8 +480,7 @@ version = "0.1.0"
 dependencies = [
  "opos-dllmem",
  "opos-dllrt",
- "opos-rtl",
- "opos-winabi",
+ "opos-shelltext",
 ]
 
 [[package]]
@@ -620,20 +623,18 @@ dependencies = [
 name = "opos-oleaut32"
 version = "0.1.0"
 dependencies = [
+ "opos-com",
  "opos-dllmem",
  "opos-dllrt",
  "opos-rtl",
- "opos-winabi",
+ "opos-shelltext",
 ]
 
 [[package]]
 name = "opos-opengl32"
 version = "0.1.0"
 dependencies = [
- "opos-dllmem",
  "opos-dllrt",
- "opos-rtl",
- "opos-winabi",
 ]
 
 [[package]]
@@ -719,10 +720,9 @@ dependencies = [
 name = "opos-rpcrt4"
 version = "0.1.0"
 dependencies = [
+ "opos-com",
  "opos-dllmem",
  "opos-dllrt",
- "opos-rtl",
- "opos-winabi",
 ]
 
 [[package]]
@@ -788,10 +788,10 @@ dependencies = [
 name = "opos-shcore"
 version = "0.1.0"
 dependencies = [
+ "opos-com",
  "opos-dllmem",
  "opos-dllrt",
- "opos-rtl",
- "opos-winabi",
+ "opos-shelltext",
 ]
 
 [[package]]
@@ -812,19 +812,32 @@ dependencies = [
 name = "opos-shell32"
 version = "0.1.0"
 dependencies = [
+ "opos-applib",
+ "opos-com",
  "opos-dllmem",
  "opos-dllrt",
  "opos-rtl",
+ "opos-shelltext",
  "opos-winabi",
+]
+
+[[package]]
+name = "opos-shelltext"
+version = "0.1.0"
+dependencies = [
+ "opos-rtl",
 ]
 
 [[package]]
 name = "opos-shlwapi"
 version = "0.1.0"
 dependencies = [
+ "opos-applib",
+ "opos-com",
  "opos-dllmem",
  "opos-dllrt",
  "opos-rtl",
+ "opos-shelltext",
  "opos-winabi",
 ]
 
@@ -946,6 +959,9 @@ dependencies = [
 [[package]]
 name = "opos-user"
 version = "0.1.0"
+dependencies = [
+ "opos-winabi",
+]
 
 [[package]]
 name = "opos-user32"
@@ -969,7 +985,7 @@ dependencies = [
  "opos-dllmem",
  "opos-dllrt",
  "opos-rtl",
- "opos-winabi",
+ "opos-shelltext",
 ]
 
 [[package]]
@@ -978,7 +994,6 @@ version = "0.1.0"
 dependencies = [
  "opos-dllmem",
  "opos-dllrt",
- "opos-rtl",
  "opos-winabi",
 ]
 

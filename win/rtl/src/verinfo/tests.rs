@@ -253,3 +253,22 @@ fn host_version_info_matches_version_dll() {
     assert!(files >= 3, "only {files} host files had a version resource to compare");
 }
 
+/// What [`make`](super::make::make) makes is found again.
+#[test]
+fn made() {
+    let strings = [("CompanyName", "Some"), ("FileVersion", "10.0.1.2"), ("Empty", "")];
+    let b = super::make::make(&super::make::Version { file: [6, 2, 1, 2], product: [10, 0, 3, 4], is_dll: true, strings: &strings });
+    assert_eq!(info_len(&b), b.len());
+    let root = query(&b, &w("\\")).unwrap();
+    let dword = |i: usize| u32::from_le_bytes(b[root.value_at() + 4 * i..][..4].try_into().unwrap());
+    assert_eq!((root.value_len, dword(0), dword(2), dword(3)), (52, 0xFEEF_04BD, 0x6_0002, 0x1_0002));
+    assert_eq!((dword(4), dword(5), dword(9)), (0xA_0000, 0x3_0004, 2));
+    let translation = query(&b, &w("\\VarFileInfo\\Translation")).unwrap();
+    assert_eq!(b[translation.value_at()..][..usize::from(translation.value_len)], [0x09, 0x04, 0xB0, 0x04]);
+    for (name, value) in strings {
+        let n = query(&b, &w(&std::format!("\\StringFileInfo\\040904b0\\{name}"))).unwrap();
+        assert!(n.text && usize::from(n.value_len) == value.len() + 1);
+        let bytes: Vec<u8> = w(value).into_iter().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(b[n.value_at()..][..bytes.len()], bytes);
+    }
+}

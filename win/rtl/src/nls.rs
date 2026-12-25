@@ -329,28 +329,59 @@ fn is_punctuation(c: u16) -> bool {
         | 0xFF01..=0xFF0F | 0xFF1A..=0xFF20 | 0xFF3B..=0xFF40 | 0xFF5B..=0xFF65)
 }
 
-/// Simple (one to one) upper case. Windows leaves the dotless i and the
-/// long s as they are (their upper case would be ASCII).
-pub fn upper(c: u16) -> u16 {
-    if c == 0x131 || c == 0x17F {
-        return c;
-    }
-    let Some(ch) = char::from_u32(u32::from(c)) else { return c };
-    let mut it = ch.to_uppercase();
-    match (it.next(), it.next()) {
-        (Some(u), None) if (u as u32) <= 0xFFFF => u as u16,
+/// `c` through one of Unicode's case mappings, if that gives one character of
+/// the first plane.
+fn single(c: u16, map: impl Iterator<Item = char>) -> u16 {
+    let mut units = map.map(|m| u16::try_from(u32::from(m)));
+    match (units.next(), units.next()) {
+        (Some(Ok(m)), None) => m,
         _ => c,
     }
 }
 
-/// Simple (one to one) lower case.
-pub fn lower(c: u16) -> u16 {
-    let Some(ch) = char::from_u32(u32::from(c)) else { return c };
-    let mut it = ch.to_lowercase();
-    match (it.next(), it.next()) {
-        (Some(l), None) if (l as u32) <= 0xFFFF => l as u16,
-        _ => c,
+/// The capital letters (and Cherokee, both cases) that Unicode has paired
+/// since the version Windows' tables are from.
+const UNPAIRED: [core::ops::RangeInclusive<u16>; 13] = [
+    0x37F..=0x37F,
+    0x524..=0x52F,
+    0x10C7..=0x10C7,
+    0x10CD..=0x10CD,
+    0x13A0..=0x13FD,
+    0x1C80..=0x1CBF,
+    0x2C2F..=0x2C2F,
+    0x2C70..=0x2C70,
+    0x2C7E..=0x2C7F,
+    0x2CEB..=0x2CF3,
+    0xA660..=0xA661,
+    0xA698..=0xA69B,
+    0xA78D..=0xA7FF,
+];
+
+/// Simple (one to one) upper case. As on Windows it is only for letters that
+/// are their capital's small letter: the dotless i, the long s, the final
+/// sigma and the micro sign stay as they are.
+pub fn upper(c: u16) -> u16 {
+    match c {
+        0..0x80 => return if (0x61..=0x7A).contains(&c) { c - 0x20 } else { c },
+        // Greek with an iota below: its capital has it beside it.
+        0x1F80..=0x1FAF => return c | 8,
+        0x1FB3 | 0x1FC3 | 0x1FF3 => return c + 9,
+        _ => {}
     }
+    let Some(ch) = char::from_u32(c.into()) else { return c };
+    let capital = single(c, ch.to_uppercase());
+    let back = char::from_u32(capital.into()).map_or(capital, |ch| single(capital, ch.to_lowercase()));
+    if back != c || UNPAIRED.iter().any(|r| r.contains(&c) || r.contains(&capital)) { c } else { capital }
+}
+
+/// Simple (one to one) lower case, of the capitals that [`upper`] gives.
+pub fn lower(c: u16) -> u16 {
+    if c < 0x80 {
+        return if (0x41..=0x5A).contains(&c) { c + 0x20 } else { c };
+    }
+    let Some(ch) = char::from_u32(c.into()) else { return c };
+    let small = single(c, ch.to_lowercase());
+    if upper(small) == c { small } else { c }
 }
 
 pub mod collate;
