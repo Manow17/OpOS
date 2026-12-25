@@ -11,7 +11,8 @@
 //! * a *heavy* one is lowered below every ordinary priority. It becomes
 //!   light after [`QUIET_LOOKS`] looks that all found it calm: of the time
 //!   in which it did not wait for a processor it ran as little as a light
-//!   one. One that only got little because others ran is not calm.
+//!   one. One that only got little because others ran is not calm, and a look
+//!   in which it did nothing but wait does not count, for or against it.
 //!
 //! A program that plays sound may use more, and its light threads count as
 //! multimedia threads: above every program, for a bounded share.
@@ -75,7 +76,7 @@ struct Known {
     /// Its run time at the last look, and its wait time.
     ran: u64,
     waited: u64,
-    /// Looks in a row that found it calm.
+    /// Looks that found it calm since the last that found it busy.
     quiet: u8,
     /// The number of the last look that saw it.
     seen: u64,
@@ -124,8 +125,10 @@ impl Favour {
                 Role::Background | Role::Sounding => {
                     let most = role.light().0;
                     let free = window.saturating_sub(waited);
-                    let calm = free >= window / SHOWN && used * 100 < free * most;
-                    k.quiet = if calm { (k.quiet + 1).min(QUIET_LOOKS) } else { 0 };
+                    if free >= window / SHOWN {
+                        let calm = used * 100 < free * most;
+                        k.quiet = if calm { (k.quiet + 1).min(QUIET_LOOKS) } else { 0 };
+                    }
                     let light = used * 100 < window * most && (first || t.standing() != Standing::Lowered || k.quiet == QUIET_LOOKS);
                     if light {
                         judged.push((process, used, t, role));

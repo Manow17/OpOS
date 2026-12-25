@@ -62,6 +62,8 @@ pub struct Thread {
     pub(super) flags: AtomicU8,
     /// `run_tsc` at which its boost ends.
     pub(super) boost_end: AtomicU64,
+    /// From when (TSC) on the boost ends as soon as it goes to sleep.
+    pub(super) boost_until: AtomicU64,
     /// The CPU whose run queue it is on, or `NOWHERE`, and the level there
     /// (both change under that queue's lock).
     pub(super) queued_on: AtomicUsize,
@@ -142,6 +144,7 @@ impl Thread {
             inputs: Inputs::new(priority),
             flags: AtomicU8::new(0),
             boost_end: AtomicU64::new(0),
+            boost_until: AtomicU64::new(0),
             queued_on: AtomicUsize::new(NOWHERE),
             queued_level: AtomicU8::new(0),
             ready_since: AtomicU64::new(0),

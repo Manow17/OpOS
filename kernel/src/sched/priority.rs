@@ -19,7 +19,7 @@
 //! Lock order: `KEY`, then a run queue. Neither is held to switch threads.
 
 use super::mutex::RawMutex;
-use super::{CpuSched, Thread, enqueue_moved, percpu, refresh_current};
+use super::{CpuSched, State, Thread, enqueue_moved, percpu, refresh_current};
 use crate::arch::{apic, cpu, vectors};
 use crate::percpu::PerCpu;
 use crate::sync::{RacyCell, SpinLock};
@@ -51,6 +51,10 @@ const BOOST_PRIORITY: u8 = 15;
 /// How long a starved thread runs boosted before it is back at its own
 /// priority.
 const BOOST_US: u64 = 2 * super::QUANTUM_US;
+/// After this time a boost also ends when the thread goes to sleep: one that
+/// hardly runs would keep it for seconds. (Not at once: one that sleeps
+/// between its work would get next to nothing.)
+const BOOST_LASTS_US: u64 = 10 * super::QUANTUM_US;
 /// How many threads one look at the run queues may boost.
 const BOOSTS_PER_SCAN: usize = 16;
 
@@ -354,11 +358,13 @@ fn boost_starved() {
     starved.iter().for_each(|t| boost(t, BOOST_US));
 }
 
-/// Lifts `t` above every program until it has run for `us`.
+/// Lifts `t` above every program until it has run for `us`, or sleeps after
+/// [`BOOST_LASTS_US`].
 fn boost(t: &Thread, us: u64) {
     let mut key = KEY.lock();
     // It may have run since it was chosen; then it did not need the boost.
     t.boost_end.store(t.run_time() + time::us_to_ticks(us), Ordering::Relaxed);
+    t.boost_until.store(cpu::rdtsc() + time::us_to_ticks(BOOST_LASTS_US), Ordering::Relaxed);
     set_flag(t, BOOSTED, true);
     update(&mut key, t);
     tell_cpu(t);
@@ -547,10 +553,14 @@ pub(super) fn expire(cpu: &PerCpu, cur: &Arc<Thread>) {
         cur.count_wait();
     }
     let now = cpu::rdtsc();
-    if boost_deadline(cur) <= now {
+    if cur.has(BOOSTED) {
         let mut key = KEY.lock();
-        set_flag(cur, BOOSTED, false);
-        update(&mut key, cur);
+        let sleeps = cur.state() != State::Running && cur.inputs(&mut key).waits_for.is_null();
+        // (Who waits for a mutex lends the boost to its holder.)
+        if boost_deadline(cur) <= now || sleeps && cur.boost_until.load(Ordering::Relaxed) <= now {
+            set_flag(cur, BOOSTED, false);
+            update(&mut key, cur);
+        }
     }
     if cur.has(MULTIMEDIA) {
         cpu.sched.share.switch(true, now);

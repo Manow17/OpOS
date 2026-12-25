@@ -4,7 +4,7 @@
 use super::gpu::rig::Program;
 use super::chain::rig::{Compositor, Presenter, Stage, Window};
 use super::priority::{Crew, Rng, eventually, from_above, gets_to, ms, runs_at, soon};
-use super::{TestResult, Tests};
+use super::{TestResult, Tests, last_cpu};
 use crate::arch::cpu;
 use crate::gui::gamemode;
 use crate::gui::queue::{self, Filter, Got};
@@ -33,6 +33,8 @@ pub const TESTS: Tests = &[
     ("favour_sorts_threads", sorts_threads),
     ("favour_judges_by_need", judges_by_need),
     ("favour_lends_through_a_mutex", lends_through_a_mutex),
+    ("favour_boosts_end", boosts_end),
+    ("favour_boosts_are_lent", boosts_are_lent),
     ("favour_starves_nobody", starves_nobody),
     ("favour_random_loads", random_loads),
     ("gamemode_which_program", which_program),
@@ -117,7 +119,8 @@ fn sorts_threads() -> TestResult {
         let mut favour = Favour::new();
         looks(&mut favour, 3, by_name);
         for (hog, base, low) in &hogs {
-            check!(soon(|| hog.standing() == Standing::Lowered), "a hog at {base} is {:?}", hog.standing());
+            // (One that had no processor yet has shown nothing.)
+            check!(looks_until(&mut favour, || hog.standing() == Standing::Lowered), "a hog at {base} is {:?}", hog.standing());
             // (Or it waited too long and has a boost.)
             check!(eventually(2_000, || hog.priority() == *low), "a hog at {base} runs at {}, not at {low}", hog.priority());
             check!(hog.base_priority() == *base, "a hog's base changed from {base} to {}", hog.base_priority());
@@ -271,6 +274,97 @@ fn lends_through_a_mutex() -> TestResult {
         check!(back.standing() == Standing::Lowered && back.priority() >= 12, "in the next looks it is {:?} at {}", back.standing(), back.priority());
         step.store(2, SeqCst);
         check!(eventually(2_000, || back.priority() == 3), "it runs at {} after it let go", back.priority());
+        drop(favour);
+        crew.finish()
+    })
+}
+
+/// A thread that waited too long comes before the game for a moment, not for
+/// as long as it takes it to use a time slice: one that hardly runs would be
+/// there for seconds. One that sleeps between its work still gets the slice.
+fn boosts_end() -> TestResult {
+    from_above(|| {
+        let cpu = last_cpu();
+        let mut crew = Crew::new(60_000);
+        let game = crew.add("game", 14, Some(cpu), |run| run.spin());
+        gets_to(&game, State::Running)?;
+        let mut favour = Favour::new();
+        for _ in 0..3 {
+            let turns = Arc::new(AtomicUsize::new(0));
+            let n = turns.clone();
+            let light = crew.add("light", 8, Some(cpu), move |run| {
+                while run.going() {
+                    n.fetch_add(1, SeqCst);
+                    sched::sleep_ms(50);
+                }
+            });
+            check!(looks_until(&mut favour, || turns.load(SeqCst) > 0), "a light thread behind the game never ran");
+            // (Nobody looks now, so there is no new boost.)
+            runs_at(&light, 8, 1_000, "a second after its turn")?;
+            check!(light.standing() == Standing::Light, "it is {:?}", light.standing());
+            check!(turns.load(SeqCst) <= 10, "it had {} turns before the game", turns.load(SeqCst));
+        }
+        let turns = Arc::new(AtomicUsize::new(0));
+        let n = turns.clone();
+        crew.add("back", 8, Some(cpu), move |run| {
+            while run.going() {
+                let end = cpu::rdtsc() + ms(1) / 2;
+                while cpu::rdtsc() < end {
+                    core::hint::spin_loop();
+                }
+                n.fetch_add(1, SeqCst);
+                sched::sleep_us(500);
+            }
+        });
+        let most = AtomicUsize::new(0);
+        let more = || {
+            most.fetch_max(turns.swap(0, SeqCst), SeqCst);
+            most.load(SeqCst) >= 3
+        };
+        check!(looks_until(&mut favour, more), "one that works and sleeps got {} turns at most", most.load(SeqCst));
+        drop(favour);
+        crew.finish()
+    })
+}
+
+/// One that waited too long and then waits for a mutex lends what it has to
+/// the holder until that lets go.
+fn boosts_are_lent() -> TestResult {
+    from_above(|| {
+        let cpu = last_cpu();
+        let mut crew = Crew::new(30_000);
+        let (m, step) = (Arc::new(Mutex::new(())), Arc::new(AtomicUsize::new(0)));
+        // No thread of the background, so it gets no boost of its own.
+        let holder = {
+            let (m, step) = (m.clone(), step.clone());
+            crew.add("holder", 1, Some(cpu), move |run| {
+                let guard = m.lock();
+                step.store(1, SeqCst);
+                run.wait_until(|| step.load(SeqCst) == 2);
+                let end = cpu::rdtsc() + ms(20);
+                while cpu::rdtsc() < end {
+                    core::hint::spin_loop();
+                }
+                drop(guard);
+            })
+        };
+        check!(soon(|| step.load(SeqCst) == 1), "the mutex was not taken");
+        let game = crew.add("game", 14, Some(cpu), |run| run.spin());
+        gets_to(&game, State::Running)?;
+        let light = {
+            let (m, step) = (m.clone(), step.clone());
+            crew.add("light", 8, Some(cpu), move |_| {
+                // Longer than a boost lasts, which is looked at when it goes
+                // to sleep: the next time is at the mutex.
+                sched::sleep_ms(45);
+                step.store(2, SeqCst);
+                drop(m.lock());
+                step.store(3, SeqCst);
+            })
+        };
+        let mut favour = Favour::new();
+        check!(looks_until(&mut favour, || step.load(SeqCst) >= 2), "a light thread behind the game never ran");
+        check!(eventually(2_000, || step.load(SeqCst) == 3), "the holder is at {}, who waits for it at {}", holder.priority(), light.priority());
         drop(favour);
         crew.finish()
     })
