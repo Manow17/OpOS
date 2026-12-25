@@ -182,7 +182,7 @@ impl Reading<'_> {
                 (pixel_slot(e.name).unwrap_or(e.register), if e.has_register() { at } else { 0 })
             } else {
                 match self.spots(&e).next() {
-                    Some((_, Spot::Slot { slot, component, .. })) if e.has_register() => (slot, component),
+                    Some((_, Spot::Slot { slot, component, .. })) if e.has_register() => (slot::STREAM * e.stream + slot, component),
                     _ => (u32::MAX, 0),
                 }
             };

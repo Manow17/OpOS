@@ -80,20 +80,26 @@ struct Levels {
     filter: Filter,
 }
 
-/// The mip asked for, with everything that limits it.
+/// The mip asked for, within the sampler's limits; maybe beyond the view's last.
 #[inline]
-fn level(image: &Image, sampler: &Sampler, lod: f32) -> f32 {
+fn level(sampler: &Sampler, lod: f32) -> f32 {
     let lod = if lod.is_nan() { 0.0 } else { lod };
     let lod = (lod + sampler.bias).min(sampler.max_lod).max(sampler.min_lod);
-    let most = image.view.mips.max(1) as f32 - 1.0;
-    if lod > 0.0 { lod.min(most) } else { 0.0 }
+    lod.max(0.0)
+}
+
+/// The same in 256ths, within the view.
+#[inline]
+fn held(image: &Image, level: f32) -> u32 {
+    nearest(level.min(image.view.mips.max(1) as f32 - 1.0) * 256.0) as u32
 }
 
 #[inline]
 fn levels(image: &Image, sampler: &Sampler, lod: f32) -> Levels {
-    let lod = level(image, sampler, lod);
+    let lod = level(sampler, lod);
+    // Smaller than the first mip, though there may be no other.
     let filter = if lod > 0.0 { sampler.min } else { sampler.mag };
-    let level = nearest(lod * 256.0) as u32;
+    let level = held(image, lod);
     match sampler.mip {
         Filter::Point => Levels { mip: (level + 128) >> 8, between: 0, filter },
         Filter::Linear => Levels { mip: level >> 8, between: level & 255, filter },
@@ -102,7 +108,7 @@ fn levels(image: &Image, sampler: &Sampler, lod: f32) -> Levels {
 
 /// What `CalculateLevelOfDetail` gives: the mip used, and before the limits.
 pub(crate) fn lod_of(image: &Image, sampler: &Sampler, footprint: Footprint) -> [u32; 4] {
-    let level = nearest(level(image, sampler, footprint.lod) * 256.0) as u32;
+    let level = held(image, level(sampler, footprint.lod));
     let used = match sampler.mip {
         Filter::Point => ((level + 128) >> 8) as f32,
         Filter::Linear => level as f32 / 256.0,

@@ -363,6 +363,22 @@ static std::vector<Case> cases() {
             if (format == 98 && dimension == 1) continue;
             all.push_back(plain(dimension, format, FETCH));
         }
+    // One mip: the lod still says which filter.
+    auto one = [&](int dimension, int how, int min, auto change) {
+        c = plain(dimension, 41, how);
+        c.mips = 1, c.min = min, c.mag = !min;
+        change(c);
+        all.push_back(c);
+    };
+    auto as_is = [](Case &) {};
+    for (int how : {LEVEL, AUTO, BIAS, GRAD})
+        for (int min : {0, 1}) one(2, how, min, as_is);
+    for (int dimension : {1, 3, 6}) one(dimension, AUTO, 0, as_is);
+    one(2, LODS, 0, as_is);
+    // Limits that leave one filter, wherever the lod lies.
+    one(2, AUTO, 0, [](Case &c) { c.least = 0.25f; });
+    one(2, AUTO, 0, [](Case &c) { c.most = 0; });
+    one(2, LEVEL, 0, [](Case &c) { c.compare = 2; });
     return all;
 }
 
@@ -388,6 +404,7 @@ static std::vector<Case> least_cases() {
     for (int anisotropy : {4, 16}) add(2, anisotropy == 4 ? BIAS : GRAD, 0, [=](Case &c) { c.anisotropy = anisotropy, c.wrap[1] = 3; });
     for (int dimension : {2, 6}) add(dimension, AUTO, 0, [](Case &c) { c.compare = 2; });
     add(2, AUTO, 0, [](Case &c) { c.offset[0] = 3, c.offset[1] = -2; });
+    for (int min : {0, 1}) add(2, AUTO, 0, [=](Case &c) { c.mips = 1, c.min = min, c.mag = !min; });
     return all;
 }
 

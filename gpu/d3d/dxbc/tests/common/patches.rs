@@ -4,7 +4,7 @@
 use super::record::Chunks;
 use super::run::{Shared, Turn, word};
 use opos_gputypes::Topology;
-use opos_gputypes::front::{Facts, Front, Semantic, slot};
+use opos_gputypes::front::{Facts, Front, Semantic};
 use opos_gputypes::shader::{Primitive, Shape, SysValue};
 use opos_shader::check::SLOTS;
 use opos_shader::run::{LANES, Lanes};
@@ -139,7 +139,7 @@ pub fn geometry(front: Front, facts: &Facts, world: &Chunks, at: Shared, out: &m
                     Some(given) if made < most => {
                         made += 1;
                         let own = facts.outputs.iter().filter(|s| u32::from(s.stream) == *stream);
-                        strip.push(words(own, |w| given[(stream * slot::STREAM * 4) as usize + w]));
+                        strip.push(words(own, |w| given[w]));
                     }
                     Some(_) => {}
                 }
