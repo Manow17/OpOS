@@ -229,14 +229,15 @@ impl Looks<'_> {
     /// Looks until nothing is `wrong` any more. (The compositor says what it
     /// does before the screen has it.)
     fn settles(&mut self, name: &str, wrong: impl Fn(&Rgb) -> Option<Area>) -> Result<(), String> {
-        let until = Instant::now() + SETTLES;
+        let mut patience = Patience::new(SETTLES);
         loop {
-            let img = self.shot()?;
+            let (img, last) = patience.look(|| self.shot());
+            let img = img?;
             let Some(w) = wrong(&img) else {
                 self.keep(name, &img)?;
                 break;
             };
-            if Instant::now() > until {
+            if last {
                 self.keep(name, &img)?;
                 return Err(format!("{name}: {w:?} is not as it must be"));
             }
@@ -254,12 +255,12 @@ impl Looks<'_> {
     /// Something comes to be seen in `room`, until it is `there`; everywhere
     /// else is the picture, at every look.
     fn part(&mut self, name: &str, room: Area, want: impl Fn(i32, i32) -> [u8; 3], there: impl Fn(&Rgb) -> bool) -> Result<(), String> {
-        let until = Instant::now() + SETTLES;
+        let mut patience = Patience::new(SETTLES);
         loop {
-            let img = self.shot()?;
+            let (img, late) = patience.look(|| self.shot());
+            let img = img?;
             let same = self.compare(&img, Some(room), &want);
             let seen = differs(&img, room, &want).is_some() && there(&img);
-            let late = Instant::now() > until;
             if same.is_err() || seen || late {
                 self.keep(name, &img)?;
             }
@@ -280,6 +281,30 @@ impl Looks<'_> {
         let free = |x: i32, y: i32| room.is_some_and(|[l, t, r, b]| (l..r).contains(&x) && (t..b).contains(&y));
         let wrong = differs(img, all(img), |x, y| if free(x, y) { at(img, x, y) } else { want(x, y) });
         wrong.map_or(Ok(()), |w| Err(format!("{w:?} is not the picture's")))
+    }
+}
+
+/// How long to look for something. What a look itself takes does not count:
+/// QEMU writes the picture into a file, and while a busy disk holds that up,
+/// for seconds, the machine stands still. So the last look is at a picture
+/// taken after the whole time, never at one from before.
+struct Patience {
+    left: Duration,
+    /// When the last look ended.
+    since: Instant,
+}
+
+impl Patience {
+    fn new(left: Duration) -> Patience {
+        Patience { left, since: Instant::now() }
+    }
+
+    /// What `look` sees, and whether that was the last time.
+    fn look<T>(&mut self, look: impl FnOnce() -> T) -> (T, bool) {
+        self.left = self.left.saturating_sub(self.since.elapsed());
+        let seen = look();
+        self.since = Instant::now();
+        (seen, self.left.is_zero())
     }
 }
 
@@ -355,6 +380,16 @@ mod tests {
             Ok(p) => println!("{}", p.report),
             Err(e) => panic!("{e}"),
         }
+    }
+
+    #[test]
+    fn a_long_look_is_not_the_last() {
+        let ms = Duration::from_millis;
+        let mut p = Patience::new(ms(20));
+        assert!(!p.look(|| sleep(ms(40))).1);
+        assert!(!p.look(|| ()).1);
+        sleep(ms(30));
+        assert!(p.look(|| ()).1);
     }
 
     #[test]
