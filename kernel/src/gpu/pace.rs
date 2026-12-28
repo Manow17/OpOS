@@ -35,8 +35,8 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-const RECENT_US: u64 = 50_000;
-const LATE_US: u64 = 30_000;
+pub const RECENT_US: u64 = 50_000;
+pub const LATE_US: u64 = 30_000;
 /// How soon a late one that has to let another go first is looked at again.
 const AGAIN_US: u64 = 1_000;
 

@@ -4,12 +4,15 @@
 
 use super::check;
 use super::rig::{Client, DATA, Memory, Program, Rig, failed, leaves_nothing, soon};
-use crate::gpu::{abi, test};
 use crate::arch::cpu;
+use crate::gpu::pace::{LATE_US, RECENT_US};
+use crate::gpu::{abi, test};
+use crate::mm::PAGE_SIZE;
 use crate::ntstatus as nt;
 use crate::sched;
 use crate::tests::TestResult;
 use crate::tests::chain::rig::Compositor;
+use crate::time::{ticks_to_us, us_to_ticks};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -27,20 +30,30 @@ struct Line<'a> {
     queue: u32,
     fence: u64,
     last: u64,
-    /// The engine's turn that each job was.
-    turns: Memory,
+    /// What each job writes, [`WORDS`] each: which of the engine's turns it
+    /// was, and when (TSC) it began and ended.
+    told: Memory,
 }
 
-/// Where a queue's `turns` are bound.
-fn turns_at(queue: u32) -> u64 {
-    DATA + (u64::from(queue) << 20)
+const WORDS: u64 = 3;
+/// Jobs that most lines have.
+const FEW: u64 = 300;
+
+/// Where what a queue's job `n` writes is bound.
+fn told_at(queue: u32, n: u64) -> u64 {
+    DATA + (u64::from(queue) << 20) + 8 * WORDS * n
 }
 
 impl<'a> Line<'a> {
     fn new(c: &'a Client) -> Result<Line<'a>, String> {
-        let (queue, turns) = (c.queue(abi::QUEUE_GRAPHICS)?, c.memory(2)?);
-        c.bind(turns_at(queue), &turns, abi::BIND_WRITE).map_err(failed("BIND"))?;
-        Ok(Line { c, queue, fence: c.fence()?, last: 0, turns })
+        Line::with_jobs(c, FEW)
+    }
+
+    /// One for `most` jobs.
+    fn with_jobs(c: &'a Client, most: u64) -> Result<Line<'a>, String> {
+        let (queue, told) = (c.queue(abi::QUEUE_GRAPHICS)?, c.memory((8 * WORDS * (most + 1)).div_ceil(PAGE_SIZE))?);
+        c.bind(told_at(queue, 0), &told, abi::BIND_WRITE).map_err(failed("BIND"))?;
+        Ok(Line { c, queue, fence: c.fence()?, last: 0, told })
     }
 
     /// Submits `n` jobs that take the engine `us` each.
@@ -51,14 +64,21 @@ impl<'a> Line<'a> {
     /// Submits one that waits for `after`.
     fn job(&mut self, us: u64, after: &[(u64, u64)]) -> TestResult {
         self.last += 1;
-        let turn = turns_at(self.queue) + 8 * self.last;
-        let job = self.c.job().words([test::TURN, turn, 0, 0]).words([test::SPIN, us, 0, 0]).words([test::END, 0, 0, 0]).end();
+        let to = told_at(self.queue, self.last);
+        check!(to + 8 * WORDS <= told_at(self.queue, 0) + self.told.bytes(), "no room for what job {} writes", self.last);
+        let job = [[test::TURN, to, 0, 0], [test::NOW, to + 8, 0, 0], [test::SPIN, us, 0, 0], [test::NOW, to + 16, 0, 0], [test::END, 0, 0, 0]];
+        let job = job.into_iter().fold(self.c.job(), |j, c| j.words(c)).end();
         self.c.submit(self.queue, job, after, &[(self.fence, self.last)]).map_err(failed("SUBMIT"))
     }
 
     /// Which of the engine's turns job `n` was.
     fn turn(&self, n: u64) -> u64 {
-        self.turns.get(n as usize)
+        self.told.get((WORDS * n) as usize)
+    }
+
+    /// When (TSC) job `n` began and ended.
+    fn times(&self, n: u64) -> [u64; 2] {
+        [1, 2].map(|i| self.told.get((WORDS * n + i) as usize))
     }
 
     fn ended(&self) -> Result<u64, String> {
@@ -77,15 +97,26 @@ const COUNTED: u64 = 30;
 /// that was ready when that ended, for each of 30, sorted. (The engine counts
 /// its turns itself: how soon a thread here wakes does not matter.) The first
 /// few are not counted: a queue that did nothing for a while finds the others'
-/// jobs out.
-fn passed_by(mine: &mut Line, other: &Line) -> Result<Vec<u64>, String> {
+/// jobs out. With `near`, neither are those before which that happened again:
+/// a busy PC stretches every job, and `mine` holds nobody back once it did
+/// nothing for [`RECENT_US`].
+fn passed_by(mine: &mut Line, other: &Line, near: bool) -> Result<Vec<u64>, String> {
+    const JOBS: u64 = COUNTED + BEFORE;
     let lent = mine.c.program.give(other.c.program.object(other.fence)?)?;
-    let (from, first) = (other.ended()? + 3, mine.last + 1);
-    for i in 0..COUNTED + BEFORE {
-        mine.job(200, &[(lent, from + i)])?;
+    let mut passed = Vec::new();
+    while passed.len() < COUNTED as usize {
+        let (from, first) = (other.ended()? + 3, mine.last + 1);
+        check!(from + JOBS <= other.last, "the others ran out of jobs; {} of {COUNTED} counted", passed.len());
+        for i in 0..JOBS {
+            mine.job(200, &[(lent, from + i)])?;
+        }
+        mine.wait()?;
+        let idle = |n: u64| mine.times(n)[0] - mine.times(n - 1)[1] >= us_to_ticks(RECENT_US);
+        // (What went out while it was idle may still be before the next.)
+        let counts = |i: &u64| !near || !idle(first + i) && !idle(first + i - 1);
+        passed.extend((BEFORE..JOBS).filter(counts).map(|i| mine.turn(first + i) - other.turn(from + i) - 1));
     }
-    mine.wait()?;
-    let mut passed: Vec<u64> = (BEFORE..COUNTED + BEFORE).map(|i| mine.turn(first + i) - other.turn(from + i) - 1).collect();
+    passed.truncate(COUNTED as usize);
     passed.sort_unstable();
     Ok(passed)
 }
@@ -93,30 +124,31 @@ fn passed_by(mine: &mut Line, other: &Line) -> Result<Vec<u64>, String> {
 /// A device of a higher level, then a process of a higher class: its job
 /// waits for one of the others, not for all that six queues have out.
 pub fn higher_goes_first(rig: &Rig) -> TestResult {
+    const JOBS: u64 = 400;
     leaves_nothing(|| {
         let mine = Client::new(rig, &Program::new()?)?;
-        let others = [Client::with_jobs(rig, &Program::new()?, 700)?, Client::with_jobs(rig, &Program::new()?, 700)?];
-        let mut me = Line::new(&mine)?;
+        let others = [Client::with_jobs(rig, &Program::new()?, 1300)?, Client::with_jobs(rig, &Program::new()?, 1300)?];
+        let mut me = Line::with_jobs(&mine, 1_000)?;
         let mut lines = Vec::new();
         for i in 0..6 {
-            lines.push(Line::new(&others[i % 2])?);
+            lines.push(Line::with_jobs(&others[i % 2], JOBS)?);
         }
         for l in &mut lines {
-            l.spin(200, 2_000)?;
+            l.spin(JOBS, 1_000)?;
         }
-        let alike = passed_by(&mut me, &lines[0])?;
+        let alike = passed_by(&mut me, &lines[0], false)?;
         check!(alike[15] >= 4, "among queues that stand alike only {alike:?} jobs went before one");
         level(&mine, 7)?;
-        let above = passed_by(&mut me, &lines[0])?;
+        let above = passed_by(&mut me, &lines[0], true)?;
         // (One that was out, and now and then one that was late.)
         check!(above[20] <= 1 && above[29] <= 3, "{above:?} jobs went before one of level 7");
         level(&mine, 0)?;
         class(&others[0], 1)?;
         class(&others[1], 1)?;
-        let class = passed_by(&mut me, &lines[0])?;
+        let class = passed_by(&mut me, &lines[0], true)?;
         check!(class[20] <= 1 && class[29] <= 3, "{class:?} jobs of a lower class went before one");
         let left: Vec<u64> = lines.iter().map(|l| l.ended()).collect::<Result<_, _>>()?;
-        check!(left.iter().all(|e| *e < 200), "the others ran out of jobs: {left:?}");
+        check!(left.iter().all(|e| *e < JOBS), "the others ran out of jobs: {left:?}");
         Ok(())
     })
 }
@@ -128,14 +160,14 @@ pub fn desktop_is_not_held(rig: &Rig) -> TestResult {
     leaves_nothing(|| {
         let game = Client::with_jobs(rig, &Program::new()?, 1500)?;
         level(&game, 7)?;
-        let mut plays = Line::new(&game)?;
+        let mut plays = Line::with_jobs(&game, 1_400)?;
         plays.spin(1_400, 1_000)?;
         let other = Client::new(rig, &Program::new()?)?;
-        let held = passed_by(&mut Line::new(&other)?, &plays)?;
+        let held = passed_by(&mut Line::new(&other)?, &plays, false)?;
         check!(held[15] >= 10, "a program's queue was passed by {held:?} jobs only: nothing to compare with");
         let desktop = Compositor::new()?;
         let client = Client::new(rig, &desktop.0.program)?;
-        let passed = passed_by(&mut Line::new(&client)?, &plays)?;
+        let passed = passed_by(&mut Line::new(&client)?, &plays, false)?;
         // (Two are out at a time; now and then the GPU thread is late.)
         check!(passed[20] <= 2 && passed[29] <= 5, "the desktop's jobs were passed by {passed:?}");
         check!(plays.ended()? < 1_400, "the game ran out of jobs");
@@ -155,7 +187,7 @@ pub fn waits_without_work(rig: &Rig) -> TestResult {
     leaves_nothing(|| {
         let game = Client::with_jobs(rig, &Program::new()?, 700)?;
         level(&game, 7)?;
-        let mut plays = Line::new(&game)?;
+        let mut plays = Line::with_jobs(&game, 600)?;
         plays.spin(600, 1_000)?;
         let other = Client::new(rig, &Program::new()?)?;
         let mut low = Line::new(&other)?;
@@ -174,12 +206,13 @@ pub fn waits_without_work(rig: &Rig) -> TestResult {
 }
 
 /// A queue that always has jobs ready stands above five others, who stand
-/// apart too: each of them gets on, and it keeps most of the engine.
+/// apart too: each of them gets on, and it keeps most of the engine. (By the
+/// times the engine wrote: how much it gets done depends on the PC.)
 pub fn starves_nobody(rig: &Rig) -> TestResult {
     leaves_nothing(|| {
         let mine = Client::with_jobs(rig, &Program::new()?, 1000)?;
         level(&mine, 7)?;
-        let mut me = Line::new(&mine)?;
+        let mut me = Line::with_jobs(&mine, 900)?;
         let others: Vec<_> = (0..5).map(|_| Client::new(rig, &Program::new()?)).collect::<Result<_, _>>()?;
         let mut lines: Vec<_> = others.iter().map(Line::new).collect::<Result<_, _>>()?;
         me.spin(900, 1_000)?;
@@ -191,10 +224,16 @@ pub fn starves_nobody(rig: &Rig) -> TestResult {
         for l in &lines {
             soon("a low queue's jobs", || l.ended().is_ok_and(|e| e == 3))?;
         }
-        let ended = me.ended()?;
-        check!(ended < 900, "the low queues had to wait for all 900 jobs");
-        check!(ended >= 150, "the high queue had only {ended} jobs while 15 late ones ran");
-        me.wait()
+        check!(me.ended()? < 900, "the low queues had to wait for all 900 jobs");
+        me.wait()?;
+        let mut late: Vec<[u64; 2]> = lines.iter().flat_map(|l| (1..=3).map(|n| l.times(n))).collect();
+        late.sort_unstable();
+        let apart: Vec<u64> = late.windows(2).map(|w| ticks_to_us(w[1][0] - w[0][1])).collect();
+        check!(apart.iter().all(|us| *us >= LATE_US), "between two late jobs only {apart:?} us");
+        let (from, to) = (late[0][0], late[14][1]);
+        let mine: u64 = (1..=900).map(|n| me.times(n)).filter(|t| (from..to).contains(&t[0])).map(|t| t[1] - t[0]).sum();
+        check!(mine * 2 >= to - from, "the high queue had the engine for {} us of {}", ticks_to_us(mine), ticks_to_us(to - from));
+        Ok(())
     })
 }
 
@@ -204,7 +243,7 @@ pub fn many_help_nobody(rig: &Rig) -> TestResult {
     leaves_nothing(|| {
         let game = Client::with_jobs(rig, &Program::new()?, 1500)?;
         level(&game, 7)?;
-        let mut plays = Line::new(&game)?;
+        let mut plays = Line::with_jobs(&game, 1_400)?;
         plays.spin(1_400, 1_000)?;
         let (many, one) = (Client::with_jobs(rig, &Program::new()?, 120)?, Client::new(rig, &Program::new()?)?);
         let mut lines: Vec<_> = (0..40).map(|_| Line::new(&many)).collect::<Result<_, _>>()?;
@@ -235,7 +274,7 @@ pub fn many_cost_little(rig: &Rig) -> TestResult {
                 lines.push(Line::new(c)?);
             }
         }
-        let mut plays = Line::new(&game)?;
+        let mut plays = Line::with_jobs(&game, JOBS)?;
         plays.spin(JOBS, 500)?;
         lines.iter_mut().try_for_each(|l| l.spin(1, 10))?;
         let (from, ended, before) = (cpu::rdtsc(), plays.ended()?, worked());
