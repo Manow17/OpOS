@@ -533,6 +533,7 @@ impl Replay<'_> {
         if !nothing && count > 0 {
             let drawing = Drawing {
                 state: &description,
+                topology,
                 vertex: &gives,
                 pixel: pixel.as_ref().map(|p| p as &dyn Program),
                 color: planes,

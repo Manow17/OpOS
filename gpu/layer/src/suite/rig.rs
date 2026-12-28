@@ -10,7 +10,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
@@ -63,12 +63,26 @@ pub struct Watch {
     pub takes: Lock<Option<u32>>,
     /// Set: a queue that is dropped goes on, as a chip's does.
     pub stays: Lock<bool>,
+    /// The code of every shader that was compiled.
+    pub codes: Lock<Vec<Weak<dyn Code>>>,
+    /// Set: what the back end was last given to translate.
+    pub given: Lock<Option<Vec<Command>>>,
 }
 
 impl Watch {
     /// How many memories there are.
     pub fn live(&self) -> usize {
         self.live.lock().len()
+    }
+
+    /// How many bytes they have.
+    pub fn live_bytes(&self) -> u64 {
+        self.live.lock().values().sum()
+    }
+
+    /// How many handles are open.
+    pub fn opened_now(&self) -> usize {
+        self.open.lock().len()
     }
 
     /// Nothing went wrong on a queue's thread.
@@ -191,7 +205,7 @@ fn uses(command: &Command, out: &mut Vec<u64>) {
         Command::Indirect { args, counter, .. } => out.extend(counter.iter().chain([args]).map(|b| b.memory.address)),
         Command::FillBuffer { to, .. } | Command::QueryBegin { to, .. } | Command::QueryEnd { to, .. } => out.push(to.memory.address),
         Command::CopyBuffer { from, to } => out.extend([from.memory.address, to.memory.address]),
-        Command::CopyTexture { from, to, .. } | Command::Resolve { from, to, .. } => out.extend([part(from), part(to)]),
+        Command::CopyTexture { from, to, .. } | Command::Resolve { from, to, .. } | Command::ResolveArea { from, to, .. } => out.extend([part(from), part(to)]),
         Command::Upload { from, to, .. } => out.extend([from.memory.address, part(to)]),
         Command::Download { from, to, .. } => out.extend([part(from), to.memory.address]),
         Command::Barrier { buffer, texture, .. } => {
@@ -199,6 +213,8 @@ fn uses(command: &Command, out: &mut Vec<u64>) {
             out.extend(texture.iter().map(|t| t.memory.address));
         }
         Command::Predicate { from: Some(from), .. } => out.push(from.memory.address),
+        Command::ClearStorage { view: ViewDesc::Buffer { buffer, .. }, .. } => out.push(buffer.memory.address),
+        Command::ClearStorage { view: ViewDesc::Texture { texture, .. }, .. } => out.push(texture.memory.address),
         _ => {}
     }
 }
@@ -240,8 +256,19 @@ impl Backend for Back {
     fn sampler(&self, desc: &SamplerDesc, out: &mut [u8; SAMPLER_BYTES]) -> Result<(), Error> {
         self.inner.sampler(desc, out)
     }
-    fn code(&self, shader: &Arc<Shader>) -> Result<Arc<dyn Code>, Error> {
-        self.inner.code(shader)
+    fn code(&self, _: &Arc<Shader>) -> Result<Arc<dyn Code>, Error> {
+        self.room()?;
+        struct Own;
+        impl Code for Own {
+            fn any(&self) -> &dyn core::any::Any {
+                self
+            }
+        }
+        // Slow enough for others to come meanwhile.
+        (0..200_000).for_each(|_| core::hint::spin_loop());
+        let code: Arc<dyn Code> = Arc::new(Own);
+        self.watch.codes.lock().push(Arc::downgrade(&code));
+        Ok(code)
     }
     fn graphics(&self, desc: &GraphicsDesc, codes: &Codes) -> Result<Arc<dyn Pipeline>, Error> {
         self.room()?;
@@ -253,6 +280,9 @@ impl Backend for Back {
     }
     fn translate(&self, _: u32, commands: &[Command]) -> Result<Arc<dyn Ready>, Error> {
         self.room()?;
+        if let Some(given) = &mut *self.watch.given.lock() {
+            *given = commands.to_vec();
+        }
         let mut used = Vec::new();
         commands.iter().for_each(|c| uses(c, &mut used));
         let watch = self.watch.clone();

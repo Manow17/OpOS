@@ -1,13 +1,15 @@
-//! Pipelines: the rules for their descriptions, and what the checks of a
-//! list need to know of them later.
+//! Pipelines: the rules for their descriptions, what the checks of a list
+//! need to know of them later, and shaders, each compiled once.
 
 use crate::base::Core;
 use crate::desc::{known, need, samples};
 use crate::format::Kind;
-use alloc::sync::Arc;
+use crate::sync::Lock;
+use alloc::collections::BTreeMap;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-use opos_gputypes::backend::{Backend, Codes};
+use opos_gputypes::backend::{Code, Codes};
 use opos_gputypes::shader::{Bound, Op, Place, Shader, Stage, Sys, Type};
 use opos_gputypes::{Blend, ComputeDesc, Depth, Error, Factor, Format, GraphicsDesc, Pipeline, StencilFace, StencilOp, Topology, usage};
 
@@ -45,6 +47,7 @@ pub struct Drawn {
     pub samples: u32,
     /// Slots of vertices it reads.
     pub slots: Vec<u32>,
+    pub topology: Topology,
 }
 
 /// None: a compute pipeline.
@@ -68,10 +71,11 @@ impl Pipeline for Made {
 }
 
 impl Reach {
-    /// What the form itself demands (words of the root that are there, sizes
-    /// of groups) is `opos_shader::check`'s.
-    fn add(&mut self, core: &Core, shader: &Shader, stage: Stage) -> Result<(), Error> {
-        need(shader.stage == stage, "a shader of another stage")?;
+    /// What a shader reaches, if it is a good one. What the form itself
+    /// demands (words of the root that are there, sizes of groups) is
+    /// `opos_shader::check`'s.
+    fn of(core: &Core, shader: &Shader) -> Result<Reach, Error> {
+        let mut reach = Reach::default();
         opos_shader::check(shader)?;
         if !core.back.info().doubles && shader.values.iter().chain(&shader.vars).any(|&t| t == Type::F64) {
             return Err(Error::Unsupported);
@@ -89,10 +93,7 @@ impl Reach {
                 Op::Load { from: p, .. } | Op::Store { to: p, .. } | Op::Atomic { on: p, .. } => match p {
                     Place::View(b) => (Some(b), None),
                     Place::Root(word) => {
-                        let address = Address { word: *word, written: !matches!(i.op, Op::Load { .. }) };
-                        if !self.addresses.contains(&address) {
-                            self.addresses.push(address);
-                        }
+                        reach.address(Address { word: *word, written: !matches!(i.op, Op::Load { .. }) });
                         continue;
                     }
                     Place::Shared | Place::Scratch => continue,
@@ -101,27 +102,116 @@ impl Reach {
                 Op::Fetch { view, .. } | Op::Write { view, .. } | Op::AtomicTexel { view, .. } | Op::Counter { view, .. } | Op::Size { view, .. } | Op::Samples { view: Some(view) } => (Some(view), None),
                 _ => continue,
             };
-            for (bound, slots) in [(view, &mut self.views), (sampler, &mut self.samplers)] {
-                let Some(b) = bound else { continue };
-                match slots.iter_mut().find(|s| s.table == b.table) {
-                    Some(s) => s.index = s.index.max(index(b)),
-                    None => slots.push(Slot { table: b.table, index: index(b) }),
-                }
+            for (bound, slots) in [(view, &mut reach.views), (sampler, &mut reach.samplers)] {
+                bound.into_iter().for_each(|b| furthest(slots, Slot { table: b.table, index: index(b) }));
             }
         }
-        Ok(())
+        Ok(reach)
+    }
+
+    fn address(&mut self, address: Address) {
+        if !self.addresses.contains(&address) {
+            self.addresses.push(address);
+        }
+    }
+
+    /// What another shader reaches too.
+    fn add(&mut self, other: &Reach) {
+        other.views.iter().for_each(|&s| furthest(&mut self.views, s));
+        other.samplers.iter().for_each(|&s| furthest(&mut self.samplers, s));
+        other.addresses.iter().for_each(|&a| self.address(a));
     }
 }
 
-/// The back end's pipeline: each shader compiled, then put together.
-pub fn made(back: &dyn Backend, d: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error> {
-    let code = |s: &Option<Arc<Shader>>| s.as_ref().map(|s| back.code(s)).transpose();
-    let vertex = back.code(&d.vertex)?;
+/// Adds a slot, of each table only the furthest.
+fn furthest(slots: &mut Vec<Slot>, new: Slot) {
+    match slots.iter_mut().find(|s| s.table == new.table) {
+        Some(s) => s.index = s.index.max(new.index),
+        None => slots.push(new),
+    }
+}
+
+/// What is known of a shader, however it is used later.
+struct Known {
+    /// Its own Arc: while this is here, no other shader can lie there.
+    shader: Weak<Shader>,
+    reach: Lock<Option<Arc<Reach>>>,
+    /// Held while it is compiled, so that whoever asks meanwhile waits.
+    code: Lock<Option<Arc<dyn Code>>>,
+}
+
+/// The shaders a device has seen, by where their Arcs point.
+#[derive(Default)]
+pub struct Shaders {
+    known: Lock<BTreeMap<usize, Arc<Known>>>,
+}
+
+/// Fewer shaders than this are not looked through for dropped ones.
+const FEW: usize = 64;
+
+impl Shaders {
+    fn get(&self, shader: &Arc<Shader>) -> Arc<Known> {
+        let mut known = self.known.lock();
+        if let Some(k) = known.get(&(Arc::as_ptr(shader) as usize)) {
+            return k.clone();
+        }
+        // Looked through whenever there are twice as many: a power of two.
+        let over = if known.len() >= FEW && known.len().is_power_of_two() { gone(&mut known) } else { Vec::new() };
+        let new = Arc::new(Known { shader: Arc::downgrade(shader), reach: Lock::default(), code: Lock::default() });
+        known.insert(Arc::as_ptr(shader) as usize, new.clone());
+        drop(known);
+        drop(over); // code is given back without the lock
+        new
+    }
+
+    /// Lets go of the code of shaders nobody has any more.
+    pub fn sweep(&self) {
+        let over = gone(&mut self.known.lock());
+        drop(over);
+    }
+
+    fn reach(&self, core: &Core, shader: &Arc<Shader>, stage: Stage) -> Result<Arc<Reach>, Error> {
+        need(shader.stage == stage, "a shader of another stage")?;
+        let known = self.get(shader);
+        let mut reach = known.reach.lock();
+        if let Some(reach) = &*reach {
+            return Ok(reach.clone());
+        }
+        Ok(reach.insert(Arc::new(Reach::of(core, shader)?)).clone())
+    }
+
+    /// The back end's code, made by the first who asks.
+    pub fn code(&self, core: &Core, shader: &Arc<Shader>) -> Result<Arc<dyn Code>, Error> {
+        let known = self.get(shader);
+        let mut code = known.code.lock();
+        if let Some(code) = &*code {
+            return Ok(code.clone());
+        }
+        Ok(code.insert(core.back.code(shader)?).clone())
+    }
+}
+
+/// Takes out what is known of shaders that were dropped.
+fn gone(known: &mut BTreeMap<usize, Arc<Known>>) -> Vec<Arc<Known>> {
+    known.extract_if(.., |_, k| k.shader.strong_count() == 0).map(|(_, k)| k).collect()
+}
+
+/// Checks and compiles a shader before a pipeline names it.
+pub fn prepare(core: &Core, shader: &Arc<Shader>) -> Result<(), Error> {
+    core.shaders.reach(core, shader, shader.stage)?;
+    core.shaders.code(core, shader).map(|_| ())
+}
+
+/// The back end's pipeline: its shaders' codes put together.
+pub fn made(core: &Core, d: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error> {
+    let code = |s: &Arc<Shader>| core.shaders.code(core, s);
+    let some = |s: &Option<Arc<Shader>>| s.as_ref().map(code).transpose();
+    let vertex = code(&d.vertex)?;
     let middle = d.middle.clone().unwrap_or_default();
-    let hull = middle.hull.map(|[point, patch]| Ok::<_, Error>([back.code(&point)?, back.code(&patch)?])).transpose()?;
-    let (domain, geometry, pixel) = (code(&middle.domain)?, code(&middle.geometry)?, code(&d.pixel)?);
+    let hull = middle.hull.map(|[point, patch]| Ok::<_, Error>([code(&point)?, code(&patch)?])).transpose()?;
+    let (domain, geometry, pixel) = (some(&middle.domain)?, some(&middle.geometry)?, some(&d.pixel)?);
     let hull = hull.as_ref().map(|[point, patch]| [point, patch]);
-    back.graphics(d, &Codes { vertex: &vertex, hull, domain: domain.as_ref(), geometry: geometry.as_ref(), pixel: pixel.as_ref() })
+    core.back.graphics(d, &Codes { vertex: &vertex, hull, domain: domain.as_ref(), geometry: geometry.as_ref(), pixel: pixel.as_ref() })
 }
 
 /// Topologies that need no stage between the vertices and the rasterizer.
@@ -130,15 +220,26 @@ pub fn simple(t: Topology) -> bool {
     matches!(t, Points | Lines | LineStrip | Triangles | TriangleStrip | TriangleFan)
 }
 
+/// What a topology is made of. One may stand in for another of its kind.
+pub fn kind(t: Topology) -> (u8, u8) {
+    use Topology::*;
+    match t {
+        Points => (1, 0),
+        Lines | LineStrip | LinesAdjacent | LineStripAdjacent => (2, 0),
+        Triangles | TriangleStrip | TriangleFan | TrianglesAdjacent | TriangleStripAdjacent => (3, 0),
+        Patches(points) => (0, points),
+    }
+}
+
 pub fn graphics(core: &Core, d: &GraphicsDesc) -> Result<PipelineFacts, Error> {
     // Pieces 10 and 11 write the rules for these.
     if d.middle.is_some() || !simple(d.topology) {
         return Err(Error::Unsupported);
     }
     let mut reach = Reach::default();
-    reach.add(core, &d.vertex, Stage::Vertex)?;
+    reach.add(&*core.shaders.reach(core, &d.vertex, Stage::Vertex)?);
     if let Some(pixel) = &d.pixel {
-        reach.add(core, pixel, Stage::Pixel)?;
+        reach.add(&*core.shaders.reach(core, pixel, Stage::Pixel)?);
     }
     linked(d)?;
     elements(d)?;
@@ -177,6 +278,7 @@ pub fn graphics(core: &Core, d: &GraphicsDesc) -> Result<PipelineFacts, Error> {
         depth_writes: d.depth.write && d.depth.test.is_some() || stencil_writes,
         samples: d.samples,
         slots,
+        topology: d.topology,
     };
     Ok(PipelineFacts { reach, drawn: Some(drawn) })
 }
@@ -242,6 +344,6 @@ fn depth(core: &Core, d: &Depth, format: Format) -> Result<(), Error> {
 
 pub fn compute(core: &Core, d: &ComputeDesc) -> Result<PipelineFacts, Error> {
     let mut reach = Reach::default();
-    reach.add(core, &d.shader, Stage::Compute)?;
+    reach.add(&*core.shaders.reach(core, &d.shader, Stage::Compute)?);
     Ok(PipelineFacts { reach, drawn: None })
 }

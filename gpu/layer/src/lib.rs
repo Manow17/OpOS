@@ -27,6 +27,16 @@
 //! * A `Ready`, the memory, heaps and pipelines it uses and the fences of a
 //!   submission live until the queue's last signal of it.
 //! * One `submit` has at most `MAX_POINTS` waits and signals.
+//! * A `Command::Topology` follows its pipeline and is of its kind.
+//! * `code` is asked once for a shader, `graphics` and `compute` with the
+//!   codes of their description's shaders.
+//!
+//! Of a list with [`Checks::Safe`] only what concerns memory: commands that
+//! broke that are gone, but viewports hold any numbers, scissors may be fewer
+//! or turned inside out, indices may be missing, a depth test may have no
+//! depth, and accesses may lack their barriers. A heap of
+//! [`Device::plain_heap`] holds what the program wrote there; its entries
+//! are the program's to answer for, as in Direct3D 12.
 //!
 //! What may surprise:
 //!

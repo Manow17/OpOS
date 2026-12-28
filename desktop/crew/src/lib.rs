@@ -15,6 +15,11 @@
 //!   counted.
 //!
 //! Between frames every helper sleeps.
+//!
+//! Several devices of one process share one crew ([`shared`]), as more threads
+//! than processors help nobody. The helpers are in one run at a time; whoever
+//! comes meanwhile works alone, and has them for what is left when they are
+//! free. So nobody waits for another's work, which may never end.
 
 #![no_std]
 
@@ -22,7 +27,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::arch::x86_64::_rdtsc;
 use core::cell::UnsafeCell;
@@ -38,6 +43,8 @@ unsafe extern "system" {
     fn ReleaseSemaphore(h: usize, count: i32, before: *mut i32) -> i32;
     fn WaitForSingleObject(h: usize, ms: u32) -> u32;
     fn CloseHandle(h: usize) -> i32;
+    fn AcquireSRWLockExclusive(lock: *mut usize);
+    fn ReleaseSRWLockExclusive(lock: *mut usize);
     fn GetCurrentThread() -> usize;
     fn GetThreadPriority(h: usize) -> i32;
     fn SetThreadPriority(h: usize, level: i32) -> i32;
@@ -70,6 +77,37 @@ pub fn start(threads: usize) -> Arc<dyn Crew> {
     let mut team = Team { shared: Arc::new(shared), helpers: Vec::new() };
     team.enlist(threads.saturating_sub(1));
     if team.helpers.is_empty() { alone() } else { Arc::new(team) }
+}
+
+/// The crew of this process: started for the first who asks, whose number of
+/// threads and priority it has, and ended with the last who uses it.
+pub fn shared(threads: usize) -> Arc<dyn Crew> {
+    static CREW: Slot = Slot { lock: UnsafeCell::new(0), crew: UnsafeCell::new(None) };
+    /// The crew, while the lock is held.
+    struct Slot {
+        lock: UnsafeCell<usize>,
+        crew: UnsafeCell<Option<Weak<dyn Crew>>>,
+    }
+    // SAFETY: `crew` is only touched under `lock`, below.
+    unsafe impl Sync for Slot {}
+    struct Unlock;
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            // SAFETY: made where the lock is held, by the same thread.
+            unsafe { ReleaseSRWLockExclusive(CREW.lock.get()) };
+        }
+    }
+    // SAFETY: the word is an SRW lock, and nothing else touches it.
+    unsafe { AcquireSRWLockExclusive(CREW.lock.get()) };
+    let _unlock = Unlock;
+    // SAFETY: we hold the lock.
+    let crew = unsafe { &mut *CREW.crew.get() };
+    if let Some(crew) = crew.as_ref().and_then(Weak::upgrade) {
+        return crew;
+    }
+    let new = start(threads);
+    *crew = Some(Arc::downgrade(&new));
+    new
 }
 
 /// A handle of ours, closed when dropped.
@@ -135,14 +173,12 @@ struct Shared {
     wake: Handle,
     /// One count when the last helper has left a run whose caller sleeps.
     done: Handle,
-    /// Callers that run something or wait for their turn, and one count for
-    /// each turn passed on.
-    callers: AtomicUsize,
-    turn: Handle,
+    /// Somebody has the helpers.
+    taken: AtomicBool,
     quit: AtomicBool,
 }
 
-// SAFETY: `work` is written by the thread that has the turn while the run is
+// SAFETY: `work` is written by the thread that took the helpers while the run is
 // closed and nobody is in it, and read by helpers that joined after that;
 // the rest is atomic or a handle.
 unsafe impl Sync for Shared {}
@@ -158,8 +194,7 @@ impl Shared {
             sleepers: AtomicUsize::new(0),
             wake: Handle::semaphore(0)?,
             done: Handle::semaphore(0)?,
-            callers: AtomicUsize::new(0),
-            turn: Handle::semaphore(0)?,
+            taken: AtomicBool::new(false),
             quit: AtomicBool::new(false),
         })
     }
@@ -277,10 +312,6 @@ impl Crew for Team {
     }
 
     fn run(&self, jobs: usize, work: &(dyn Fn(usize) + Sync)) {
-        let wanted = self.helpers.len().min(jobs.saturating_sub(1));
-        if wanted == 0 {
-            return (0..jobs).for_each(work);
-        }
         /// Ends the run, also when the caller's own work panics.
         struct Finish<'a>(&'a Shared);
         impl Drop for Finish<'_> {
@@ -288,26 +319,30 @@ impl Crew for Team {
                 let s = self.0;
                 s.next.store(usize::MAX / 2, Ordering::Relaxed); // nothing more to take
                 s.close();
-                // SAFETY: nobody is in the run any more, and the turn is ours.
+                // SAFETY: nobody is in the run any more, and the helpers are ours.
                 unsafe { *s.work.get() = None };
-                if s.callers.fetch_sub(1, Ordering::AcqRel) > 1 {
-                    s.turn.release(1);
-                }
+                s.taken.store(false, Ordering::Release);
             }
         }
         let s = &*self.shared;
-        if s.callers.fetch_add(1, Ordering::AcqRel) > 0 {
-            s.turn.wait();
+        // Alone until the helpers are free and there is something for them.
+        let mut first = 0;
+        while first + 1 >= jobs || self.helpers.is_empty() || s.taken.swap(true, Ordering::Acquire) {
+            if first >= jobs {
+                return;
+            }
+            work(first);
+            first += 1;
         }
         // SAFETY: the pointer's lifetime is taken off; `Finish` takes it out
-        // again before `work` can end. Nobody is in the run, and the turn is
-        // ours.
+        // again before `work` can end. Nobody is in the run, and the helpers
+        // are ours.
         unsafe { *s.work.get() = Some((core::mem::transmute::<&(dyn Fn(usize) + Sync), Work>(work), jobs)) };
-        s.next.store(0, Ordering::Relaxed);
+        s.next.store(first, Ordering::Relaxed);
         let before = s.run.load(Ordering::Relaxed);
         s.run.store((before | (NUMBER - 1)).wrapping_add(1) | OPEN, Ordering::SeqCst);
         let finish = Finish(s);
-        s.call(self.helpers.len(), wanted);
+        s.call(self.helpers.len(), self.helpers.len().min(jobs - first - 1));
         s.work();
         drop(finish);
     }
@@ -350,8 +385,48 @@ mod tests {
         each_once(&*alone(), 10);
     }
 
+    /// The only test that asks for the shared one.
     #[test]
-    fn callers_take_turns() {
+    fn a_process_shares_one() {
+        let crews: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8).map(|_| s.spawn(|| shared(3))).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(crews.iter().all(|c| Arc::ptr_eq(c, &crews[0])));
+        assert_eq!((crews[0].threads(), shared(7).threads()), (3, 3));
+        each_once(&*shared(5), 100);
+        // It ends with its last user, and the next one starts another.
+        let old = Arc::downgrade(&crews[0]);
+        drop(crews);
+        assert!(old.upgrade().is_none());
+        assert_eq!(shared(2).threads(), 2);
+    }
+
+    /// A run that does not end keeps nobody else from working.
+    #[test]
+    fn nobody_waits_for_another() {
+        let crew = start(4);
+        let (inside, over) = (AtomicUsize::new(0), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                crew.run(4, &|_| {
+                    inside.fetch_add(1, Ordering::SeqCst);
+                    while !over.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                })
+            });
+            while inside.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            each_once(&*crew, 100);
+            over.store(true, Ordering::SeqCst);
+        });
+        each_once(&*crew, 100);
+    }
+
+    #[test]
+    fn callers_share_the_helpers() {
         let crew = start(4);
         std::thread::scope(|s| {
             for _ in 0..4 {

@@ -69,6 +69,19 @@ fn meet(topology: Topology, indices: Option<&[u32]>, wide: bool, count: u32, cha
     (met.into_inner().unwrap(), counts)
 }
 
+/// A drawing's topology counts, not that of its state.
+#[test]
+fn the_drawing_says_the_topology() {
+    use Topology::*;
+    for topology in [Points, Lines, LineStrip, Triangles, TriangleStrip, TriangleFan] {
+        let own = meet(topology, None, true, 6, |_| ());
+        for state in [Points, LineStrip, Triangles] {
+            let (met, counts) = meet(state, None, true, 6, |d| d.topology = topology);
+            assert!(met == own.0 && counts == own.1, "{topology:?} in place of {state:?}");
+        }
+    }
+}
+
 #[test]
 fn vertices_make_primitives() {
     use Topology::*;
