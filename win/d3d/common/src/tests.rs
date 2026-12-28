@@ -1,10 +1,11 @@
 //! What the tests share, and those of the crate as a whole.
 
-use crate::{Gpu, gpu};
+use crate::{Class, Gpu, Key, gpu};
 use opos_gpu::Device;
 use opos_gputypes::shader::Shader;
 use opos_gputypes::*;
 use std::boxed::Box;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::vec::Vec;
 
@@ -56,17 +57,23 @@ fn devices_share_one_gpu() {
 pub struct Spy {
     inner: Arc<dyn Backend>,
     last: Mutex<Vec<Command>>,
+    made: AtomicUsize,
 }
 
 impl Spy {
     pub fn device() -> (Device, Arc<Spy>) {
         let system = opos_gpu::host::system();
-        let spy = Arc::new(Spy { inner: opos_gpu::null::open(system.clone()), last: Mutex::default() });
+        let spy = Arc::new(Spy { inner: opos_gpu::null::open(system.clone()), last: Mutex::default(), made: AtomicUsize::default() });
         (Device::over(system, spy.clone()), spy)
     }
 
     pub fn last(&self) -> Vec<Command> {
         std::mem::take(&mut *self.last.lock().unwrap())
+    }
+
+    /// How many graphics pipelines it made.
+    pub fn pipelines(&self) -> usize {
+        self.made.load(Ordering::Relaxed)
     }
 }
 
@@ -96,6 +103,7 @@ impl Backend for Spy {
         self.inner.code(shader)
     }
     fn graphics(&self, desc: &GraphicsDesc, codes: &Codes) -> Result<Arc<dyn Pipeline>, Error> {
+        self.made.fetch_add(1, Ordering::Relaxed);
         self.inner.graphics(desc, codes)
     }
     fn compute(&self, desc: &ComputeDesc, code: &Arc<dyn Code>) -> Result<Arc<dyn Pipeline>, Error> {
@@ -108,4 +116,37 @@ impl Backend for Spy {
     fn queue(&self, kind: u32) -> Result<Box<dyn BackQueue>, Error> {
         self.inner.queue(kind)
     }
+}
+
+/// The way of a draw, from a program's bytes to a pipeline, and the same one again.
+#[test]
+fn bytes_become_a_pipeline() {
+    const VERTEX: &[u8] = include_bytes!("../../../../gpu/d3d/container/tests/data/vs.dxbc");
+    const PIXEL: &[u8] = include_bytes!("../../../../gpu/d3d/container/tests/data/ps.dxbc");
+    let gpu = Gpu::over(device()).unwrap();
+    let key = Key { bindings: Arc::new([]), zero: None, data: None, state: Arc::new([]) };
+    let draw = || {
+        let [vertex, pixel] = [VERTEX, PIXEL].map(|bytes| gpu.shaders.begin(&gpu.shaders.source(Class::Dxbc, bytes).unwrap(), &key).wait().unwrap());
+        let (vertex, pixel) = gpu.shaders.link(&vertex.shader, &pixel.shader, None);
+        assert!(pixel.inputs.iter().all(|io| io.mask != 0));
+        let face = StencilFace { fail: StencilOp::Keep, depth_fail: StencilOp::Keep, pass: StencilOp::Keep, test: Compare::Always };
+        let inputs = vertex.inputs.iter().enumerate().filter(|(_, io)| io.mask != 0 && io.system.is_none());
+        let desc = GraphicsDesc {
+            elements: inputs.map(|(input, _)| Element { slot: 0, format: Format::Rgba32Float, offset: 16 * input as u32, instances: 0, input: input as u32 }).collect(),
+            vertex,
+            middle: None,
+            pixel: Some(pixel),
+            topology: Topology::Triangles,
+            strip_cut: false,
+            raster: Raster { wire: false, cull: Cull::None, front_ccw: false, bias: 0, bias_clamp: 0.0, bias_slope: 0.0, clip_depth: true },
+            depth: Depth { test: None, write: false, stencil: false, read_mask: 0, write_mask: 0, front: face, back: face },
+            depth_format: Format::Unknown,
+            targets: std::vec![Target { format: Format::Rgba8Unorm, blend: None, logic: None, mask: 15 }],
+            alpha_to_coverage: false,
+            samples: 1,
+            sample_mask: u32::MAX,
+        };
+        gpu.pipelines.get(&gpu.device, &desc).unwrap()
+    };
+    assert!(Arc::ptr_eq(&draw(), &draw()));
 }

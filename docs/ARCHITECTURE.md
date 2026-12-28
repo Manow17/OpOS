@@ -9556,8 +9556,8 @@ pub struct Pending { state: () }
 impl Pending { pub fn wait(&self) -> Result<Arc<Ready>, Refused>; }
 
 /// For Direct3D 10 to 12. Drops outputs nobody reads, gives 0 for what is missing, packs the
-/// rest into the rasterizer's 32 slots. `primitive`: the slot where a
-/// geometry shader writes SV_PrimitiveID, which `to` then reads, flat.
+/// rest into the rasterizer's 32 slots. `primitive`: where a geometry shader
+/// writes SV_PrimitiveID (slot * 4 + component), which `to` then reads, flat.
 pub fn link(from: &Shader, to: &Shader, primitive: Option<u32>) -> (Shader, Shader);
 
 /// Everything that chooses a pipeline, equal bit for bit.

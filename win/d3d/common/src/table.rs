@@ -2,19 +2,28 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::hash::{Hash, Hasher};
 
 /// Below so many entries nothing is ever forgotten.
 const LEAST: usize = 2048;
 
-/// Keys to values. Whenever it has doubled, the entries go that `idle` names,
-/// so that a program that makes new things for ever does not fill the memory.
+/// Keys to values. Whenever it has doubled, the entries go that `idle` names and
+/// that nobody asked for since the time before, so that a program that makes
+/// new things for ever does not fill the memory, and one that goes on with old
+/// ones keeps them.
 pub struct Table<K, V> {
-    entries: BTreeMap<u64, Vec<(K, V)>>,
+    entries: BTreeMap<u64, Vec<Entry<K, V>>>,
     count: usize,
     /// How many entries it takes to look for idle ones.
     sweep: usize,
     idle: fn(&K, &V) -> bool,
+}
+
+struct Entry<K, V> {
+    key: K,
+    value: V,
+    asked: Cell<bool>,
 }
 
 impl<K: Hash + Eq, V> Table<K, V> {
@@ -23,7 +32,9 @@ impl<K: Hash + Eq, V> Table<K, V> {
     }
 
     pub fn get(&self, key: &K) -> Option<&V> {
-        self.entries.get(&hash(key))?.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        let entry = self.entries.get(&hash(key))?.iter().find(|e| e.key == *key)?;
+        entry.asked.set(true);
+        Some(&entry.value)
     }
 
     /// What is there for `key`, else `make`'s.
@@ -35,19 +46,20 @@ impl<K: Hash + Eq, V> Table<K, V> {
             self.forget();
         }
         let same = self.entries.entry(hash(key)).or_default();
-        let at = same.iter().position(|(k, _)| k == key).unwrap_or_else(|| {
-            same.push((key.clone(), make()));
+        let at = same.iter().position(|e| e.key == *key).unwrap_or_else(|| {
+            same.push(Entry { key: key.clone(), value: make(), asked: Cell::default() });
             self.count += 1;
             same.len() - 1
         });
-        &same[at].1
+        same[at].asked.set(true);
+        &same[at].value
     }
 
     pub fn remove(&mut self, key: &K) {
         let at = hash(key);
         if let Some(same) = self.entries.get_mut(&at) {
             let before = same.len();
-            same.retain(|(k, _)| k != key);
+            same.retain(|e| e.key != *key);
             self.count -= before - same.len();
             if same.is_empty() {
                 self.entries.remove(&at);
@@ -58,7 +70,7 @@ impl<K: Hash + Eq, V> Table<K, V> {
     fn forget(&mut self) {
         let idle = self.idle;
         self.entries.retain(|_, same| {
-            same.retain(|(k, v)| !idle(k, v));
+            same.retain(|e| e.asked.take() || !idle(&e.key, &e.value));
             !same.is_empty()
         });
         self.count = self.entries.values().map(Vec::len).sum();
@@ -126,6 +138,11 @@ mod tests {
         assert!(t.len() < 100_000);
         t.remove(&1);
         assert_eq!(t.get(&1), None);
+        // What is asked for again and again stays, idle or not.
+        for i in 200_000..300_000 {
+            t.get_or(&i, || i * 2);
+            assert_eq!(*t.get_or(&500_000, || i * 2), 400_000);
+        }
     }
 
     #[test]
