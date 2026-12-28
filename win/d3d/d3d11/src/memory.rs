@@ -7,8 +7,10 @@
 //!
 //! The pool gives nothing smaller than 64 KiB, and programs make thousands of
 //! small buffers: up to 32 KiB they are cells of a power of two, cut out of
-//! slabs.
+//! slabs. A slab goes back to the pool when its last cell is free, but for one
+//! of each size, or a single buffer made and dropped would fetch it each time.
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -35,10 +37,25 @@ struct Home {
 
 #[derive(Default)]
 struct Cells {
-    /// By size. What lies in them is old.
-    free: [Vec<Buffer>; SIZES],
+    sizes: [Slabs; SIZES],
     /// In use until a point.
     waits: Vec<(u64, Piece)>,
+}
+
+/// The slabs with cells of one size, by their addresses.
+#[derive(Default)]
+struct Slabs {
+    all: BTreeMap<u64, Slab>,
+    /// Those with a free cell: the lowest is filled first, so that others empty.
+    open: BTreeSet<u64>,
+}
+
+struct Slab {
+    memory: Buffer,
+    /// Given back; what lies in them is old.
+    free: Vec<u16>,
+    /// The cells from here on were never used: all zeros.
+    fresh: u16,
 }
 
 #[derive(Clone)]
@@ -89,18 +106,7 @@ impl Memory {
             let hold = self.hold(buffer.clone(), false);
             return Ok(Place { buffer, hold });
         };
-        let mut cells = self.home.cells.lock();
-        let (memory, old) = match cells.free[index(cell)].pop() {
-            Some(memory) => (memory, true),
-            None => {
-                let slab = self.pool.buffer(SLAB)?;
-                let piece = |i| Buffer { memory: slab.memory.clone(), offset: slab.offset + i * cell, size: cell };
-                // The others are old in name only.
-                cells.free[index(cell)].extend((1..SLAB / cell).rev().map(piece));
-                (piece(0), false)
-            }
-        };
-        drop(cells);
+        let (memory, old) = self.home.cells.lock().sizes[index(cell)].take(cell, &self.pool)?;
         if clean && old {
             // SAFETY: `cell` bytes of memory that nobody else has.
             unsafe { memory.memory.cpu.add(memory.offset as usize).write_bytes(0, cell as usize) };
@@ -136,14 +142,56 @@ impl Memory {
 }
 
 impl Cells {
-    /// Takes a cell; gives back what is none.
+    /// Takes a piece out of use; gives back what the pool gets.
     fn back(&mut self, piece: Piece) -> Option<Buffer> {
         if !piece.cell {
             return Some(piece.memory);
         }
-        self.free[index(piece.memory.size)].push(piece.memory);
-        None
+        self.sizes[index(piece.memory.size)].back(&piece.memory)
     }
+}
+
+impl Slabs {
+    /// A cell, and whether it is an old one.
+    fn take(&mut self, cell: u64, pool: &Pool) -> Result<(Buffer, bool), Error> {
+        let at = match self.open.first() {
+            Some(at) => *at,
+            None => {
+                let memory = pool.buffer(SLAB)?;
+                let at = address(&memory);
+                self.all.insert(at, Slab { memory, free: Vec::new(), fresh: 0 });
+                self.open.insert(at);
+                at
+            }
+        };
+        let slab = self.all.get_mut(&at).expect("an open slab is there");
+        let old = slab.free.pop();
+        let number = old.unwrap_or(slab.fresh);
+        slab.fresh += u16::from(old.is_none());
+        if slab.free.is_empty() && u64::from(slab.fresh) == SLAB / cell {
+            self.open.remove(&at);
+        }
+        let offset = slab.memory.offset + u64::from(number) * cell;
+        Ok((Buffer { memory: slab.memory.memory.clone(), offset, size: cell }, old.is_some()))
+    }
+
+    /// Gives back the slab if nothing else is in it, and another one has room.
+    fn back(&mut self, cell: &Buffer) -> Option<Buffer> {
+        let at = *self.all.range(..=address(cell)).next_back().expect("a cell is in a slab").0;
+        let slab = self.all.get_mut(&at)?;
+        slab.free.push(((address(cell) - at) / cell.size) as u16);
+        self.open.insert(at);
+        let empty = slab.free.len() == usize::from(slab.fresh);
+        (empty && self.open.len() > 1).then(|| {
+            self.open.remove(&at);
+            self.all.remove(&at)
+        })?.map(|slab| slab.memory)
+    }
+}
+
+/// The GPU's.
+fn address(buffer: &Buffer) -> u64 {
+    buffer.memory.address + buffer.offset
 }
 
 impl Hold {

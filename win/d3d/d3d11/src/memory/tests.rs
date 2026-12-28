@@ -49,3 +49,22 @@ fn cells_do_not_overlap() {
     assert!(areas.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0));
     assert!(areas.iter().all(|(at, _)| at % 64 == 0));
 }
+
+/// Many small buffers do not keep their memory for good.
+#[test]
+fn slabs_go_back() {
+    let device = device();
+    let slabs = || device.memory.home.cells.lock().sizes[super::index(256)].all.len();
+    for used in [0, 9] {
+        let all: std::vec::Vec<_> = (0..5000).map(|_| device.memory.buffer(256, false).unwrap()).collect();
+        assert_eq!(slabs(), 5000_usize.div_ceil(256));
+        all.iter().for_each(|p| p.hold.uses(used));
+        // Every second one first, so that no slab is empty until late.
+        let (even, odd): (std::vec::Vec<_>, std::vec::Vec<_>) = all.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
+        drop(even);
+        assert_eq!(slabs(), 20);
+        drop(odd);
+        device.memory.reached(used);
+        assert_eq!(slabs(), 1);
+    }
+}
