@@ -5,8 +5,9 @@
 //! bound the same way is one [`Pending`]. What nobody but the cache holds is
 //! forgotten once the cache has doubled.
 
+use crate::link::Links;
 use crate::nine;
-use crate::sync::{Condition, Lock};
+use crate::sync::{Condition, Lock, Turn};
 use crate::table::Table;
 use crate::Workers;
 use alloc::boxed::Box;
@@ -122,6 +123,7 @@ pub struct Shaders {
     workers: Workers,
     sources: Lock<Sources>,
     begun: Lock<Begun>,
+    pub(crate) links: Links,
 }
 
 impl Shaders {
@@ -132,6 +134,7 @@ impl Shaders {
             workers: workers.clone(),
             sources: Lock::new(Table::new(|_, s| Arc::strong_count(s) == 1)),
             begun: Lock::new(Table::new(|_, p| Arc::strong_count(p) == 1 && p.over())),
+            links: Links::default(),
         }
     }
 
@@ -207,7 +210,7 @@ pub struct Pending {
 
 enum Stage {
     Waits(Box<Job>),
-    Runs,
+    Runs(Turn),
     Over(Result<Arc<Ready>, Refused>),
 }
 
@@ -221,13 +224,16 @@ struct Job {
 const NO_MEMORY: Refused = Refused::Large("no memory for a shader's constants");
 
 impl Pending {
-    /// Waits for it, or makes it here if no worker has come to it yet.
+    /// Waits for it, or makes it here if no worker has come to it yet. A worker
+    /// that is at it has the priority of who waits until it is done.
     pub fn wait(&self) -> Result<Arc<Ready>, Refused> {
         self.work();
         let mut state = self.state.lock();
         loop {
-            if let Stage::Over(result) = &*state {
-                return result.clone();
+            match &mut *state {
+                Stage::Over(result) => return result.clone(),
+                Stage::Runs(turn) => turn.lift(),
+                Stage::Waits(_) => {}
             }
             self.over.sleep(&mut state);
         }
@@ -244,17 +250,22 @@ impl Pending {
 
     /// Makes it, unless somebody has or does.
     fn work(&self) {
+        self.run(Job::make);
+    }
+
+    fn run(&self, make: impl FnOnce(&Job) -> Result<Ready, Refused>) {
         let job = {
             let mut state = self.state.lock();
             if !matches!(*state, Stage::Waits(_)) {
                 return;
             }
-            let Stage::Waits(job) = core::mem::replace(&mut *state, Stage::Runs) else { return };
+            let Stage::Waits(job) = core::mem::replace(&mut *state, Stage::Runs(Turn::begin())) else { return };
             job
         };
-        let result = job.make().map(Arc::new);
-        *self.state.lock() = Stage::Over(result);
+        let result = make(&job).map(Arc::new);
+        let turn = core::mem::replace(&mut *self.state.lock(), Stage::Over(result));
         self.over.wake_all();
+        drop(turn);
     }
 }
 

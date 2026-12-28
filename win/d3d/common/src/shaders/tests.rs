@@ -124,6 +124,74 @@ fn nothing_in_the_bytes_is_trusted() {
     assert!(made > 0);
 }
 
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> usize;
+    fn GetCurrentThread() -> usize;
+    fn GetProcessAffinityMask(process: usize, own: *mut usize, system: *mut usize) -> i32;
+    fn SetThreadAffinityMask(thread: usize, mask: usize) -> usize;
+    fn SetThreadPriority(thread: usize, level: i32) -> i32;
+    fn GetThreadPriority(thread: usize) -> i32;
+}
+
+/// A worker, below normal, is at a shader; threads at normal keep its processor
+/// busy. Who waits gets the shader long before Windows helps a thread that
+/// starves (after 4 seconds), and the worker is below normal again.
+#[test]
+fn a_worker_is_lifted_while_somebody_waits() {
+    const BELOW_NORMAL: i32 = -1;
+    let device = device();
+    let pool = Pool::new(&device, 1 << 20);
+    let from = From::Source(Arc::new(Source { digest: [0; 16], program: Program::Dxbc(opos_dxbc::parse(VERTEX).unwrap()) }));
+    let pending = Pending { state: Lock::new(super::Stage::Waits(Box::new(Job { from, key: plain(), device, pool }))), over: Condition::default() };
+    let (mut own, mut system) = (0, 0);
+    // SAFETY: two locals to write to.
+    unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut own, &mut system) };
+    // SAFETY: a thread's own handle, and a processor the process may use.
+    let stay = move || assert!(unsafe { SetThreadAffinityMask(GetCurrentThread(), own.isolate_lowest_one()) } != 0);
+    let (begun, busy, stop) = (AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0));
+    let on = |flag: &AtomicU32, count| flag.load(Ordering::Relaxed) >= count;
+    std::thread::scope(|s| {
+        let worker = s.spawn(|| {
+            stay();
+            // SAFETY: a thread's own handle.
+            unsafe { SetThreadPriority(GetCurrentThread(), BELOW_NORMAL) };
+            pending.run(|job| {
+                begun.store(1, Ordering::Relaxed);
+                while !on(&busy, 2) {
+                    core::hint::spin_loop();
+                }
+                (0..20_000_000_u32).for_each(|i| _ = core::hint::black_box(i));
+                job.make()
+            });
+            // SAFETY: as above.
+            unsafe { GetThreadPriority(GetCurrentThread()) }
+        });
+        while !on(&begun, 1) {
+            std::thread::yield_now();
+        }
+        for _ in 0..2 {
+            s.spawn(|| {
+                stay();
+                busy.fetch_add(1, Ordering::Relaxed);
+                while !on(&stop, 1) {
+                    core::hint::spin_loop();
+                }
+            });
+        }
+        while !on(&busy, 2) {
+            std::thread::yield_now();
+        }
+        let start = std::time::Instant::now();
+        let ready = pending.wait();
+        let took = start.elapsed();
+        stop.store(1, Ordering::Relaxed);
+        assert!(ready.is_ok());
+        assert!(took.as_secs_f32() < 2.0, "{took:?}");
+        assert_eq!(worker.join().unwrap(), BELOW_NORMAL);
+    });
+}
+
 /// Work goes on while there is some, on threads that sleep without it, and
 /// ends with the last who holds them.
 #[test]

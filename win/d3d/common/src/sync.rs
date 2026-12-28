@@ -14,7 +14,11 @@ unsafe extern "system" {
     fn WakeConditionVariable(condition: *mut usize);
     fn WakeAllConditionVariable(condition: *mut usize);
     fn CreateThread(security: usize, stack: usize, start: unsafe extern "system" fn(*mut c_void) -> u32, param: *mut c_void, flags: u32, id: *mut u32) -> usize;
+    fn GetCurrentProcess() -> usize;
+    fn GetCurrentThread() -> usize;
     fn GetCurrentThreadId() -> u32;
+    fn DuplicateHandle(from: usize, h: usize, to: usize, copy: *mut usize, access: u32, inherit: i32, options: u32) -> i32;
+    fn GetThreadPriority(thread: usize) -> i32;
     fn GetActiveProcessorCount(group: u16) -> u32;
     fn SetThreadPriority(thread: usize, level: i32) -> i32;
     fn WaitForSingleObject(h: usize, ms: u32) -> u32;
@@ -95,6 +99,56 @@ impl Condition {
     pub fn wake_all(&self) {
         // SAFETY: a condition variable.
         unsafe { WakeAllConditionVariable(self.0.get()) };
+    }
+}
+
+/// A thread at a piece of work that others may come to wait for. It gets their
+/// priority while they do, and its own back when this goes: else one below
+/// normal could stand still for as long as others keep the processors busy.
+pub struct Turn {
+    /// The thread's, for any thread to use. 0: there is none to be had.
+    thread: usize,
+    was: i32,
+    now: i32,
+}
+
+impl Turn {
+    /// The calling thread's.
+    pub fn begin() -> Turn {
+        const SAME_ACCESS: u32 = 2;
+        let mut thread = 0;
+        // SAFETY: a copy of this thread's handle goes into a local.
+        let was = unsafe {
+            DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut thread, 0, 0, SAME_ACCESS);
+            GetThreadPriority(GetCurrentThread())
+        };
+        Turn { thread, was, now: was }
+    }
+
+    /// The calling thread waits for it from now on.
+    pub fn lift(&mut self) {
+        // SAFETY: plain calls, with a handle of ours.
+        unsafe {
+            let mine = GetThreadPriority(GetCurrentThread());
+            if self.thread != 0 && mine > self.now && SetThreadPriority(self.thread, mine) != 0 {
+                self.now = mine;
+            }
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if self.thread == 0 {
+            return;
+        }
+        // SAFETY: our handle, closed only here.
+        unsafe {
+            if self.now != self.was {
+                SetThreadPriority(self.thread, self.was);
+            }
+            CloseHandle(self.thread);
+        }
     }
 }
 

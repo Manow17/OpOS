@@ -274,11 +274,19 @@ impl Bytes {
 ///
 /// Tell it every use before the command that makes it, and only what the list
 /// then does: `Target` for a draw that has it as a target, `Sampled` and
-/// `Storage` for what the shaders may reach. A command with several uses has one
-/// call for each: storage first, then what it reads, then what else it writes.
-/// (A barrier is for a whole texture, and one to storage takes the others' use
-/// of it back.) `Common` is for the end of a list. The books are of one list:
-/// every list begins with everything visible.
+/// `Storage` for what the shaders may reach. `Common` is for the end of a list.
+/// The books are of one list: every list begins with everything visible.
+///
+/// **Order matters** for a command with several uses. It has one call for each,
+/// all of them before the command:
+///
+/// 1. what is storage,
+/// 2. what it reads,
+/// 3. what else it writes: targets, depth, where a copy goes.
+///
+/// A barrier is for a whole texture, and one to storage takes back what others
+/// of the same command were just allowed. In another order the layer refuses the
+/// list, or a read does not wait for what was stored. Nothing notices it here.
 #[derive(Default)]
 pub struct Tracker {
     textures: BTreeMap<(usize, u64), Parts>,

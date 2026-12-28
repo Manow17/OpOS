@@ -1,5 +1,6 @@
 //! The process's one opening of an adapter.
 
+use crate::blit::Tools;
 use crate::formats::Formats;
 use crate::sync::Lock;
 use crate::{Pipelines, Shaders, Workers};
@@ -21,6 +22,8 @@ pub struct Gpu {
     pub pipelines: Pipelines,
     pub workers: Workers,
     formats: Formats,
+    /// What `Blit` draws with.
+    pub(crate) tools: Tools,
 }
 
 impl Gpu {
@@ -33,6 +36,7 @@ impl Gpu {
             shaders: Shaders::new(&device, &pool, &workers),
             pipelines: Pipelines::default(),
             formats: Formats::of(&device),
+            tools: Tools::default(),
             device,
             pool,
             workers,

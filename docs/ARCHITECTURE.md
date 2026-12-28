@@ -9561,8 +9561,8 @@ pub struct Pending { state: () }
 impl Pending { pub fn wait(&self) -> Result<Arc<Ready>, Refused>; }
 
 /// For Direct3D 10 to 12. Drops outputs nobody reads, gives 0 for what is missing, packs the
-/// rest into the rasterizer's 32 slots. `primitive`: the slot where a
-/// geometry shader writes SV_PrimitiveID, which `to` then reads, flat.
+/// rest into the rasterizer's 32 slots. `primitive`: where a geometry shader
+/// writes SV_PrimitiveID (slot * 4 + component), which `to` then reads, flat.
 pub fn link(from: &Shader, to: &Shader, primitive: Option<u32>) -> (Shader, Shader);
 
 /// Everything that chooses a pipeline, equal bit for bit.
@@ -9618,8 +9618,9 @@ pub trait BackBuffer: Send + Sync {
     /// Takes it out of the output merger, as a flip does.
     fn unbind(&self);
 }
+/// `number`: the program's name of `format`; DXGI's 89 is made in 24.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub struct ChainDesc { pub width: u32, pub height: u32, pub format: Format, pub buffers: u32, pub samples: u32, pub usage: u32, pub flags: u32, pub model: Model }
+pub struct ChainDesc { pub width: u32, pub height: u32, pub format: Format, pub number: u32, pub buffers: u32, pub samples: u32, pub usage: u32, pub flags: u32, pub model: Model }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Model { Discard, Sequential, FlipSequential, FlipDiscard }
 /// Direct3D 9's chains, and DXGI's.
