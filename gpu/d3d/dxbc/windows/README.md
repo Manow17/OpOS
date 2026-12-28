@@ -63,7 +63,7 @@ A shader file starts with comment lines, then `#include "world.hlsl"`, then `mai
 
 The judge compiles it for every model listed with /Od, default and /O3 (D3DCompile flags SKIP_OPTIMIZATION, 0,
 OPTIMIZATION_LEVEL3; the names end in Od, O1, O3), strips reflection and debug data, drops variants with equal bytecode, and runs each. It also takes ready
-`.dxbc` files, named `<stage>-<name>.dxbc` or `<stage>-<name>.inexact.dxbc` (1 sample).
+`.dxbc` files, named `<stage>-<name>.dxbc` or `<stage>-<name>.inexact.dxbc`, or with `.samples4` before that (else 1 sample).
 
 A case's name has no stage in it (`cs-flow.hlsl` gives "flow 5_0 Od"): name and stage together are unique. Each case runs twice
 from the same start; if the runs differ it is refused and not recorded. `JUDGE_DEBUG=1` prints what the debug layer says, and is

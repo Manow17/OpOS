@@ -214,6 +214,20 @@ fn inst(i: &Inst, out: &mut Vec<u32>) -> u32 {
     i.op as u32 | i.controls | u32::from(count > 0) << 31
 }
 
+/// The words of one token.
+pub(crate) fn token(t: &Token, ranges: bool) -> Vec<u32> {
+    let mut rest = Vec::new();
+    let data = |class: u32, words: &[u32]| [&[53 | class << 11, words.len() as u32 + 2], words].concat();
+    let first = match t {
+        Token::Constants(words) => return data(3, words),
+        Token::Data(class, words) => return data(*class, words),
+        Token::Do(i) => inst(i, &mut rest),
+        Token::Declare(d) => Writer { ranges }.declare(d, &mut rest),
+    };
+    let start = if rest.len() > 126 { vec![first | 1 << 31, rest.len() as u32 + 2] } else { vec![first | (rest.len() as u32 + 1) << 24] };
+    [start, rest].concat()
+}
+
 /// The bytes of a `SHDR` or `SHEX` part.
 pub fn encode(p: &Code) -> Vec<u8> {
     let kind = match p.stage {
@@ -225,32 +239,7 @@ pub fn encode(p: &Code) -> Vec<u8> {
         Stage::Compute => 5,
     };
     let mut all = vec![kind << 16 | u32::from(p.major) << 4 | u32::from(p.minor), 0];
-    let w = Writer { ranges: p.has_ranges() };
-    for t in &p.tokens {
-        let mut rest = Vec::new();
-        let data = |class: u32, words: &Vec<u32>, all: &mut Vec<u32>| {
-            all.extend_from_slice(&[53 | class << 11, words.len() as u32 + 2]);
-            all.extend_from_slice(words);
-        };
-        let first = match t {
-            Token::Constants(words) => {
-                data(3, words, &mut all);
-                continue;
-            }
-            Token::Data(class, words) => {
-                data(*class, words, &mut all);
-                continue;
-            }
-            Token::Do(i) => inst(i, &mut rest),
-            Token::Declare(d) => w.declare(d, &mut rest),
-        };
-        if rest.len() > 126 {
-            all.extend_from_slice(&[first | 1 << 31, rest.len() as u32 + 2]);
-        } else {
-            all.push(first | (rest.len() as u32 + 1) << 24);
-        }
-        all.extend_from_slice(&rest);
-    }
+    p.tokens.iter().for_each(|t| all.extend(token(t, p.has_ranges())));
     all[1] = all.len() as u32;
     all.iter().flat_map(|w| w.to_le_bytes()).collect()
 }

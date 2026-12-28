@@ -1,12 +1,15 @@
-//! The listing of a program, in the words of Microsoft's disassembler, so that
-//! the two can be compared line by line.
+//! The listing of a program, letter by letter as Microsoft's disassembler
+//! writes it: programs show it, and tests compare the two.
 
 use crate::token::*;
 use crate::{Opcode, Reads};
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::{self, Display, Formatter, Write};
 use opos_gputypes::shader::Stage;
 
+/// No line is moved in further than this.
+const DEEP: usize = 32;
 const LETTERS: [char; 4] = ['x', 'y', 'z', 'w'];
 
 fn letters(mask: u8) -> impl Iterator<Item = char> {
@@ -61,11 +64,101 @@ fn register(file: File) -> &'static str {
     }
 }
 
+/// What the numbers of a literal are taken for.
+#[derive(Clone, Copy, PartialEq)]
+enum Literal {
+    Float,
+    Int,
+    Double,
+    /// The instruction only moves them; they may be anything.
+    Any,
+}
+
 /// How an operand's surroundings show it.
 #[derive(Clone, Copy)]
 struct Style {
-    reads: Reads,
+    literal: Literal,
+    /// The precision of the result, where the operand is a number of its kind.
+    result: Option<u8>,
     ranges: bool,
+    hex: bool,
+}
+
+/// Beyond this an integer is easier to read by its bits.
+const GREAT: i32 = 10_000;
+
+struct Number(u32, Literal, bool);
+
+impl Display for Number {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let Number(w, literal, hex) = *self;
+        let float = f32::from_bits(w);
+        let small = (-GREAT..=GREAT).contains(&(w as i32));
+        match literal {
+            _ if hex => write!(f, "0x{w:08x}"),
+            Literal::Float | Literal::Double => decimal(float.into(), 1 << 29, f),
+            _ if small => write!(f, "{}", w as i32),
+            Literal::Any if float.is_normal() || w == 1 << 31 => decimal(float.into(), 1 << 29, f),
+            _ => write!(f, "0x{w:08x}"),
+        }
+    }
+}
+
+/// As C's `%f` of old wrote it, down to what is no number. `least`: the value
+/// of a number's lowest bit, in units of a double's.
+fn decimal(n: f64, least: u64, f: &mut Formatter) -> fmt::Result {
+    let quiet = n.to_bits() >> 51 & 1 != 0;
+    let bare = n.to_bits() & ((1 << 51) - least) == 0;
+    f.write_str(if !n.is_finite() && n.is_sign_negative() { "-" } else { "" })?;
+    match n {
+        _ if n.is_infinite() => f.write_str("1.#INF00"),
+        _ if n.is_nan() && n.is_sign_negative() && quiet && bare => f.write_str("1.#IND00"),
+        _ if n.is_nan() => f.write_str("1.#QNAN0"),
+        _ => write!(f, "{n:.6}"),
+    }
+}
+
+/// What operand `k` of an instruction is, if it is a literal.
+fn literal(op: Opcode, k: usize) -> Literal {
+    use Opcode::*;
+    match op {
+        Mov | MovC | SwapC | StoreUavTyped => Literal::Any,
+        StoreRaw if k >= 2 => Literal::Any,
+        StoreStructured if k >= 3 => Literal::Any,
+        Gather4PoC | Gather4PoCS => Literal::Int, // what is compared, too
+        Gather4Po if k == 2 => Literal::Int, // texels
+        Gather4PoS if k == 3 => Literal::Int,
+        _ if k < op.operands().0 => Literal::Int, // places
+        _ => match op.reads() {
+            Reads::Float => Literal::Float,
+            Reads::Int => Literal::Int,
+            Reads::Double => Literal::Double,
+        },
+    }
+}
+
+/// Whether operand `k` is a number of the result's kind, whose precision the
+/// listing says beside its own.
+fn converts(op: Opcode, k: usize) -> bool {
+    use Opcode::*;
+    match op {
+        MovC => k > 1,
+        IShl | IShr | UShr | Bfi => k == 1,
+        Mov | Add | Mul | Mad | Div | Min | Max | Dp2 | Dp3 | Dp4 | Exp | Log | Sqrt | Rsq | Rcp | Frc | RoundNe | RoundNi | RoundPi | RoundZ | SinCos => true,
+        IAdd | IMad | IMul | UMul | UMad | UDiv | IMin | IMax | UMin | UMax | INeg | And | Or | Xor | Not => true,
+        DerivRtx | DerivRty | DerivRtxCoarse | DerivRtxFine | DerivRtyCoarse | DerivRtyFine => true,
+        _ => false,
+    }
+}
+
+fn precision(p: u8) -> &'static str {
+    match p {
+        precision::FLOAT16 => "min16f",
+        precision::FLOAT10 => "min2_8f",
+        precision::SINT16 => "min16i",
+        precision::UINT16 => "min16u",
+        _ => "def32",
+    }
 }
 
 struct Shown<'a>(&'a Operand, Style);
@@ -82,19 +175,22 @@ impl Display for Shown<'_> {
         match o.file {
             File::Immediate32 => {
                 f.write_str("l(")?;
+                let between = if style.literal == Literal::Any { "," } else { ", " };
                 for (k, &w) in o.words.iter().enumerate() {
-                    f.write_str(if k > 0 { ", " } else { "" })?;
-                    match style.reads {
-                        Reads::Int => write!(f, "{}", w as i32)?,
-                        _ => write!(f, "{:?}", f32::from_bits(w))?,
-                    }
+                    write!(f, "{}{}", if k > 0 { between } else { "" }, Number(w, style.literal, style.hex))?;
                 }
                 f.write_char(')')?;
             }
             File::Immediate64 => {
                 f.write_str("d(")?;
+                if style.hex {
+                    o.words.iter().enumerate().try_for_each(|(k, &w)| write!(f, "{}0x{w:08x}", if k > 0 { ", " } else { "" }))?;
+                    return f.write_char(')');
+                }
                 for (k, w) in o.words.as_chunks::<2>().0.iter().enumerate() {
-                    write!(f, "{}{:?}l", if k > 0 { ", " } else { "" }, f64::from_bits(u64::from(w[1]) << 32 | u64::from(w[0])))?;
+                    f.write_str(if k > 0 { ", " } else { "" })?;
+                    decimal(f64::from_bits(u64::from(w[1]) << 32 | u64::from(w[0])), 1, f)?;
+                    f.write_char('l')?;
                 }
                 f.write_char(')')?;
             }
@@ -113,7 +209,7 @@ impl Display for Shown<'_> {
                     match &i.plus {
                         None if k == 0 && joined => write!(f, "{}", i.base)?,
                         None => write!(f, "[{}]", i.base)?,
-                        Some(p) => write!(f, "[{} + {}]", Shown(p, style), i.base)?,
+                        Some(p) => write!(f, "[{} + {}]", Shown(p, Style { result: None, ..style }), i.base)?,
                     }
                 }
             }
@@ -135,13 +231,11 @@ impl Display for Shown<'_> {
         if o.absolute {
             f.write_char('|')?;
         }
-        f.write_str(match o.precision {
-            precision::FLOAT16 => " {min16f}",
-            precision::FLOAT10 => " {min2_8f}",
-            precision::SINT16 => " {min16i}",
-            precision::UINT16 => " {min16u}",
-            _ => "",
-        })?;
+        match style.result {
+            Some(result) if result != o.precision => write!(f, " {{{} as {}}}", precision(o.precision), precision(result))?,
+            _ if o.precision != 0 => write!(f, " {{{}}}", precision(o.precision))?,
+            _ => {}
+        }
         f.write_str(if o.non_uniform { " { nonuniform }" } else { "" })
     }
 }
@@ -220,7 +314,7 @@ impl Display for Registers<'_> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let Registers(letter, r, ranges) = *self;
         if !ranges {
-            return write!(f, "{}{}", if letter == "CB" { "cb" } else { letter }, r.id);
+            return write!(f, "{letter}{}", r.id);
         }
         letter.chars().try_for_each(|c| f.write_char(c.to_ascii_uppercase()))?;
         write!(f, "{}[{}:", r.id, r.low)?;
@@ -268,7 +362,7 @@ fn given(g: Given) -> (&'static str, &'static str, &'static str) {
 }
 
 fn declare(d: &Declare, ranges: bool, f: &mut dyn Write) -> fmt::Result {
-    let style = Style { reads: Reads::Int, ranges };
+    let style = Style { literal: Literal::Int, result: None, ranges, hex: false };
     let pick = |names: &[&'static str], n: u32| names.get(n as usize).copied().unwrap_or("undefined");
     match d {
         Declare::Flags(w) => {
@@ -285,6 +379,9 @@ fn declare(d: &Declare, ranges: bool, f: &mut dyn Write) -> fmt::Result {
                 "allResourcesBound",
             ];
             let mut first = true;
+            if w >> 11 & 0x1ff == 0 {
+                f.write_str("none")?;
+            }
             for (_, text) in all.iter().enumerate().filter(|(k, _)| w >> (11 + k) & 1 != 0) {
                 write!(f, "{}{text}", if first { " " } else { " | " })?;
                 first = false;
@@ -330,9 +427,9 @@ fn declare(d: &Declare, ranges: bool, f: &mut dyn Write) -> fmt::Result {
         Declare::IndexRange { first, count } => write!(f, "dcl_indexrange {} {count}", Shown(first, style)),
         Declare::Temps(n) => write!(f, "dcl_temps {n}"),
         Declare::IndexableTemp { register, size, components } => write!(f, "dcl_indexableTemp x{register}[{size}], {components}"),
-        Declare::GsInput(n) if *n >= 8 => write!(f, "dcl_inputprimitive patch{}", n - 7),
-        Declare::GsInput(n) => write!(f, "dcl_inputprimitive {}", pick(&["undefined", "point", "line", "triangle", "undefined", "undefined", "lineadj", "triangleadj"], *n)),
-        Declare::GsOutput(n) => write!(f, "dcl_outputtopology {}", pick(&["undefined", "pointlist", "linelist", "linestrip", "trianglelist", "trianglestrip"], *n)),
+        Declare::GsInput(n) if *n >= 8 => write!(f, "dcl_inputprimitive patch{} ", n - 7),
+        Declare::GsInput(n) => write!(f, "dcl_inputprimitive {} ", pick(&["undefined", "point", "line", "triangle", "undefined", "undefined", "lineadj", "triangleadj"], *n)),
+        Declare::GsOutput(n) => write!(f, "dcl_outputtopology {} ", pick(&["undefined", "pointlist", "linelist", "linestrip", "trianglelist", "trianglestrip"], *n)),
         Declare::MostVertices(n) => write!(f, "dcl_maxout {n}"),
         Declare::GsInstances(n) => write!(f, "dcl_gsinstances {n}"),
         Declare::Stream(o) => write!(f, "dcl_stream {}", Shown(o, style)),
@@ -353,7 +450,7 @@ fn declare(d: &Declare, ranges: bool, f: &mut dyn Write) -> fmt::Result {
     }
 }
 
-fn inst(i: &Inst, ranges: bool, f: &mut dyn Write) -> fmt::Result {
+fn inst(i: &Inst, ranges: bool, hex: bool, f: &mut dyn Write) -> fmt::Result {
     f.write_str(i.op.name())?;
     match i.op {
         Opcode::BreakC | Opcode::CallC | Opcode::ContinueC | Opcode::RetC | Opcode::If | Opcode::Discard => f.write_str(if i.nonzero() { "_nz" } else { "_z" })?,
@@ -399,9 +496,8 @@ fn inst(i: &Inst, ranges: bool, f: &mut dyn Write) -> fmt::Result {
     }
     let to = i.op.operands().0;
     for (k, o) in i.operands.iter().enumerate() {
-        // Offsets and places are integers, whatever is read there.
-        let reads = if k >= to { i.op.reads() } else { Reads::Int };
-        write!(f, "{}{}", if k == 0 { " " } else { ", " }, Shown(o, Style { reads, ranges }))?;
+        let result = if k >= to && converts(i.op, k) { i.operands.first().map(|to| to.precision) } else { None };
+        write!(f, "{}{}", if k == 0 { " " } else { ", " }, Shown(o, Style { literal: literal(i.op, k), result, ranges, hex }))?;
         if i.op == Opcode::InterfaceCall {
             write!(f, "[{}]", i.function)?;
         }
@@ -409,8 +505,36 @@ fn inst(i: &Inst, ranges: bool, f: &mut dyn Write) -> fmt::Result {
     Ok(())
 }
 
-impl Display for Code {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+/// What a line of the listing is of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LineOf {
+    Version,
+    Declaration,
+    Instruction,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Line {
+    pub of: LineOf,
+    /// Where in the bytecode it stands, in bytes.
+    pub at: usize,
+    /// More than one line for constants; without the last line's end.
+    pub text: String,
+}
+
+/// Rows of four words, one below the other.
+fn constants(words: &[u32], hex: bool, f: &mut dyn Write) -> fmt::Result {
+    f.write_str("dcl_immediateConstantBuffer { ")?;
+    for (k, w) in words.as_chunks::<4>().0.iter().enumerate() {
+        let w = w.map(|w| Number(w, Literal::Any, hex));
+        write!(f, "{}{{ {}, {}, {}, {}}}", if k > 0 { ",\n                              " } else { "" }, w[0], w[1], w[2], w[3])?;
+    }
+    f.write_str(" }")
+}
+
+impl Code {
+    /// The listing, line by line. `hex`: numbers by their bits.
+    pub fn lines(&self, hex: bool) -> Vec<Line> {
         let stage = match self.stage {
             Stage::Pixel => "ps",
             Stage::Vertex => "vs",
@@ -419,40 +543,44 @@ impl Display for Code {
             Stage::Domain => "ds",
             Stage::Compute => "cs",
         };
-        writeln!(f, "{stage}_{}_{}", self.major, self.minor)?;
-        let mut deep = 0usize;
+        let mut all = Vec::with_capacity(self.tokens.len() + 1);
+        all.push(Line { of: LineOf::Version, at: 0, text: alloc::format!("{stage}_{}_{}", self.major, self.minor) });
+        let (mut deep, mut at) = (0usize, 8);
         for t in &self.tokens {
-            match t {
+            let mut text = String::new();
+            // A String takes everything.
+            let (of, _) = match t {
                 Token::Do(i) => {
                     if matches!(i.op, Opcode::EndIf | Opcode::EndLoop | Opcode::EndSwitch | Opcode::Else) {
                         deep = deep.saturating_sub(1);
                     }
-                    (0..deep.min(32)).try_for_each(|_| f.write_str("  "))?;
-                    inst(i, self.has_ranges(), f)?;
+                    (0..deep.min(DEEP)).for_each(|_| text.push_str("  "));
+                    let done = inst(i, self.has_ranges(), hex, &mut text);
+                    if i.operands.is_empty() && i.op != Opcode::Sync {
+                        text.push(' ');
+                    }
                     if matches!(i.op, Opcode::If | Opcode::Loop | Opcode::Switch | Opcode::Else) {
                         deep += 1;
                     }
+                    (if i.op == Opcode::HsDecls { LineOf::Declaration } else { LineOf::Instruction }, done)
                 }
-                Token::Declare(d) => declare(d, self.has_ranges(), f)?,
-                Token::Constants(words) => {
-                    f.write_str("dcl_immediateConstantBuffer {")?;
-                    for (k, w) in words.as_chunks::<4>().0.iter().enumerate() {
-                        let w = w.map(f32::from_bits);
-                        write!(f, "{} {{{:?}, {:?}, {:?}, {:?}}}", if k > 0 { "," } else { "" }, w[0], w[1], w[2], w[3])?;
-                    }
-                    f.write_str(" }")?;
-                }
-                Token::Data(class, words) => write!(f, "data {class}, {} words", words.len())?,
-            }
-            f.write_char('\n')?;
+                Token::Declare(d) => (LineOf::Declaration, declare(d, self.has_ranges(), &mut text)),
+                Token::Constants(words) => (LineOf::Declaration, constants(words, hex, &mut text)),
+                Token::Data(class, words) => (LineOf::Declaration, write!(text, "data {class}, {} words", words.len())),
+            };
+            all.push(Line { of, at, text });
+            at += 4 * crate::encode::token(t, self.has_ranges()).len();
         }
-        Ok(())
+        all
     }
-}
 
-impl Code {
     /// The listing.
     pub fn show(&self) -> String {
-        alloc::format!("{self}")
+        let mut all = String::new();
+        self.lines(false).iter().for_each(|l| {
+            all.push_str(&l.text);
+            all.push('\n');
+        });
+        all
     }
 }

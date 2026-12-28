@@ -1075,17 +1075,19 @@ int main(int argc, char **argv) {
         for (size_t i = 1; i < rest.size(); i++) {
             string file = rest[i].substr(rest[i].find_last_of("/\\") + 1), stem = file.substr(0, file.find_last_of('.'));
             bool ready = file.size() > 5 && file.substr(file.size() - 5) == ".dxbc", inexact = false;
-            size_t mark = stem.rfind(".inexact");
-            if (mark != string::npos) {
-                stem.resize(mark);
-                inexact = true;
-            }
+            auto marked = [&](const char *with) {
+                size_t mark = stem.rfind(with);
+                if (mark != string::npos) stem.resize(mark);
+                return mark != string::npos;
+            };
+            inexact = marked(".inexact");
+            const uint8_t samples = marked(".samples4") ? 4 : 1;
             if (stem.size() > 3 && stem[2] == '-') stem = stem.substr(3);
             vector<Case> cases;
             try {
                 if (ready) {
                     Bytes code = load(rest[i]);
-                    cases.push_back({stem, code, code, 1, inexact});
+                    cases.push_back({stem, code, code, samples, inexact});
                 }
                 else compile_cases(rest[i], stem, cases, failed);
             } catch (Refused &r) {

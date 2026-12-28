@@ -29,7 +29,7 @@ fn listed() {
     let pairs = lines("cs pairs");
     for line in [
         "cs_5_0",
-        "dcl_constantbuffer cb0[16], dynamicIndexed",
+        "dcl_constantbuffer CB0[16], dynamicIndexed",
         "dcl_indexableTemp x0[8], 4",
         "dcl_thread_group 8, 1, 1",
         "imul r2.xyzw, r3.xyzw, r0.xyzw, r1.xyzw",
@@ -43,7 +43,7 @@ fn listed() {
     }
     // Blocks stand deeper.
     let flow = lines("cs flow");
-    let depth = |what: &str| flow.iter().filter(|l| l.trim() == what).map(|l| l.len() - what.len()).max();
+    let depth = |what: &str| flow.iter().filter(|l| l.trim() == what).map(|l| l.len() - l.trim_start().len()).max();
     assert_eq!((depth("continue"), depth("endswitch"), depth("ret")), (Some(4), Some(2), Some(4)));
 }
 
