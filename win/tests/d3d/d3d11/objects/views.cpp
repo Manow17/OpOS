@@ -102,6 +102,25 @@ static void back(const char *what, ID3D11Resource *r, const Depth *d) {
     words(what, code, desc);
 }
 
+static HRESULT old(ID3D11Resource *r, const D3D11_SHADER_RESOURCE_VIEW_DESC *d) { return device->CreateShaderResourceView(r, d, nullptr); }
+static HRESULT old(ID3D11Resource *r, const D3D11_RENDER_TARGET_VIEW_DESC *d) { return device->CreateRenderTargetView(r, d, nullptr); }
+static HRESULT old(ID3D11Resource *r, const D3D11_UNORDERED_ACCESS_VIEW_DESC *d) { return device->CreateUnorderedAccessView(r, d, nullptr); }
+static HRESULT old(ID3D11Resource *r, const Depth *d) { return device->CreateDepthStencilView(r, d, nullptr); }
+
+static void no_flags(void *) {}
+static void no_flags(Depth *d) { d->Flags = 0; }
+
+// An older description from a program's stack: what its dimension does not use
+// is whatever was there.
+template <class Desc, class Dimension> static HRESULT dirty(ID3D11Resource *r, UINT format, Dimension dimension, std::initializer_list<UINT> words) {
+    Desc d;
+    memset(&d, 0xcd, sizeof d);
+    d.Format = (DXGI_FORMAT)format, d.ViewDimension = dimension, no_flags(&d);
+    UINT *at = (UINT *)&d.Texture1D;
+    for (UINT word : words) *at++ = word;
+    return old(r, &d);
+}
+
 // Formats we lack by design: video's, and targets and storage of a few.
 static bool lacks(UINT f) { return f == 68 || f == 69 || f == 89 || (f >= 100 && f <= 109) || f == 113 || f == 114; }
 static bool lacks_target(UINT f) { return (f >= 5 && f <= 8) || f == 67; }
@@ -252,6 +271,35 @@ int main() {
             line.add(' ');
         }
         both->Release();
+    }
+
+    {
+        using S = D3D11_SHADER_RESOURCE_VIEW_DESC;
+        using R = D3D11_RENDER_TARGET_VIEW_DESC;
+        using A = D3D11_UNORDERED_ACCESS_VIEW_DESC;
+        ID3D11Resource *line1s = kinds[2].resource, *flats = kinds[4].resource, *cubes = kinds[6].resource, *samples = kinds[9].resource, *deep = kinds[10].resource;
+        ID3D11Texture2D *one = flat(16, 2, 1, 44, 0x40), *three = flat(16, 2, 3, 44, 0x40), *many = flat(16, 1, 3, 44, 0x40, 4);
+        ID3D11Texture1D *thin = line1(16, 2, 3, 40, 0x40);
+        Line line("garbage where a description has no words: views ");
+        line.add(dirty<S>(kinds[0].resource, 28, D3D11_SRV_DIMENSION_BUFFER, {0, 1}));
+        line.add(dirty<S>(line1s, 28, D3D11_SRV_DIMENSION_TEXTURE1D, {0, 1})), line.add(dirty<S>(line1s, 28, D3D11_SRV_DIMENSION_TEXTURE1DARRAY, {0, 1, 0, 1}));
+        line.add(dirty<S>(flats, 28, D3D11_SRV_DIMENSION_TEXTURE2D, {0, 1})), line.add(dirty<S>(flats, 28, D3D11_SRV_DIMENSION_TEXTURE2DARRAY, {0, 1, 0, 1}));
+        line.add(dirty<S>(kinds[8].resource, 28, D3D11_SRV_DIMENSION_TEXTURE2DMS, {})), line.add(dirty<S>(samples, 28, D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY, {0, 1}));
+        line.add(dirty<S>(deep, 28, D3D11_SRV_DIMENSION_TEXTURE3D, {0, 1})), line.add(dirty<S>(cubes, 28, D3D11_SRV_DIMENSION_TEXTURECUBE, {0, 1}));
+        for (char c : " targets ") if (c) line.add(c);
+        line.add(dirty<R>(kinds[0].resource, 28, D3D11_RTV_DIMENSION_BUFFER, {0, 1}));
+        line.add(dirty<R>(line1s, 28, D3D11_RTV_DIMENSION_TEXTURE1D, {0})), line.add(dirty<R>(line1s, 28, D3D11_RTV_DIMENSION_TEXTURE1DARRAY, {0, 0, 1}));
+        line.add(dirty<R>(flats, 28, D3D11_RTV_DIMENSION_TEXTURE2D, {0})), line.add(dirty<R>(flats, 28, D3D11_RTV_DIMENSION_TEXTURE2DARRAY, {0, 0, 1}));
+        line.add(dirty<R>(kinds[8].resource, 28, D3D11_RTV_DIMENSION_TEXTURE2DMS, {})), line.add(dirty<R>(samples, 28, D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY, {0, 1})), line.add(dirty<R>(deep, 28, D3D11_RTV_DIMENSION_TEXTURE3D, {0, 0, 1}));
+        for (char c : " storage ") if (c) line.add(c);
+        line.add(dirty<A>(kinds[0].resource, 28, D3D11_UAV_DIMENSION_BUFFER, {0, 1, 0}));
+        line.add(dirty<A>(line1s, 28, D3D11_UAV_DIMENSION_TEXTURE1D, {0})), line.add(dirty<A>(line1s, 28, D3D11_UAV_DIMENSION_TEXTURE1DARRAY, {0, 0, 1}));
+        line.add(dirty<A>(flats, 28, D3D11_UAV_DIMENSION_TEXTURE2D, {0})), line.add(dirty<A>(flats, 28, D3D11_UAV_DIMENSION_TEXTURE2DARRAY, {0, 0, 1})), line.add(dirty<A>(deep, 28, D3D11_UAV_DIMENSION_TEXTURE3D, {0, 0, 1}));
+        for (char c : " depth ") if (c) line.add(c);
+        line.add(dirty<Depth>(thin, 40, D3D11_DSV_DIMENSION_TEXTURE1D, {0})), line.add(dirty<Depth>(thin, 40, D3D11_DSV_DIMENSION_TEXTURE1DARRAY, {0, 0, 1}));
+        line.add(dirty<Depth>(one, 45, D3D11_DSV_DIMENSION_TEXTURE2D, {0})), line.add(dirty<Depth>(three, 45, D3D11_DSV_DIMENSION_TEXTURE2DARRAY, {0, 0, 1}));
+        line.add(dirty<Depth>(many, 45, D3D11_DSV_DIMENSION_TEXTURE2DMS, {})), line.add(dirty<Depth>(many, 45, D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY, {0, 1}));
+        one->Release(), three->Release(), many->Release(), thin->Release();
     }
 
     // Depth: flags, dimensions, and formats with a stencil.

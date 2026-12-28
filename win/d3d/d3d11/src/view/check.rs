@@ -70,6 +70,9 @@ fn parts(role: Role, dimension: u32) -> &'static [Word] {
         BUFFER if role == Role::Access => &[First, Count, Flags],
         BUFFER | SAMPLES_ARRAY => &[First, Count],
         LINE => &[Mip],
+        // Depth has no newer description, and so never a plane.
+        PLANE if role == Role::Depth => &[Mip],
+        PLANES if role == Role::Depth => &[Mip, First, Count],
         PLANE => &[Mip, Plane],
         LINES | VOLUME => &[Mip, First, Count],
         PLANES => &[Mip, First, Count, Plane],
