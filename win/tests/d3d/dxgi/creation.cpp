@@ -163,8 +163,7 @@ int main() {
     window = judge::window(64, 64);
     order();
     say("-- one thing changed");
-    // (Format 89 needs piece 12's tables.)
-    TABLE("format", d.Format = (DXGI_FORMAT)value, 0, 2, 10, 11, 24, 27, 28, 29, 61, 71, 85, 86, 87, 88, 91);
+    TABLE("format", d.Format = (DXGI_FORMAT)value, 0, 2, 10, 11, 24, 27, 28, 29, 61, 71, 85, 86, 87, 88, 89, 91);
     TABLE("buffers", d.BufferCount = value, 0, 1, 2, 3, 16, 17);
     TABLE("samples", d.SampleDesc.Count = value, 0, 2, 3, 4, 8);
     TABLE("quality", d.SampleDesc.Quality = value, 1);
@@ -173,6 +172,9 @@ int main() {
     TABLE("usage", d.BufferUsage = value, 0, 0x10, 0x40, 0x100, 0x200, 0x400, 0x430);
     TABLE("flag", d.Flags = value, 1, 2, 4, 8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000, 0x2000);
     TABLE("flag on BGRA", (d.Flags = value, d.Format = DXGI_FORMAT_B8G8R8A8_UNORM), 4);
+    auto wide = desc(DXGI_SWAP_EFFECT_DISCARD, 1, 0, DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM);
+    wide.SampleDesc.Count = 4;
+    attempt("format 89 with samples", wide);
     attempt("kind 2", desc((DXGI_SWAP_EFFECT)2, 2));
     attempt("kind 5", desc((DXGI_SWAP_EFFECT)5, 2));
     older(), described(), one_window(), twelve();

@@ -38,6 +38,8 @@ pub struct ChainDesc {
     pub width: u32,
     pub height: u32,
     pub format: Format,
+    /// The program's name of it: DXGI's 89 is made in 24.
+    pub number: u32,
     pub buffers: u32,
     pub samples: u32,
     pub usage: u32,

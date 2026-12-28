@@ -9618,8 +9618,9 @@ pub trait BackBuffer: Send + Sync {
     /// Takes it out of the output merger, as a flip does.
     fn unbind(&self);
 }
+/// `number`: the program's name of `format`; DXGI's 89 is made in 24.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub struct ChainDesc { pub width: u32, pub height: u32, pub format: Format, pub buffers: u32, pub samples: u32, pub usage: u32, pub flags: u32, pub model: Model }
+pub struct ChainDesc { pub width: u32, pub height: u32, pub format: Format, pub number: u32, pub buffers: u32, pub samples: u32, pub usage: u32, pub flags: u32, pub model: Model }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Model { Discard, Sequential, FlipSequential, FlipDiscard }
 /// Direct3D 9's chains, and DXGI's.

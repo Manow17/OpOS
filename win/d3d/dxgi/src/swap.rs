@@ -111,7 +111,11 @@ impl SwapChain {
             return DXGI_ERROR_INVALID_CALL;
         }
         let covered = self.screen.covered();
-        match self.pictures.lock().present(interval, flags, damage) {
+        let mut pictures = self.pictures.lock();
+        if let Err(why) = pictures.ramp(self.screen.ramp()) {
+            return why;
+        }
+        match pictures.present(interval, flags, damage) {
             S_OK if covered => DXGI_STATUS_OCCLUDED,
             answer => answer,
         }

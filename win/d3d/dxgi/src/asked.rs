@@ -13,14 +13,17 @@ const MOST_BUFFERS: u32 = 16;
 const LARGEST: u32 = 16384;
 
 const FLIP_FORMATS: [u32; 4] = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM];
-const OLDER_FORMATS: [u32; 6] = [
+const OLDER_FORMATS: [u32; 7] = [
     DXGI_FORMAT_R16G16B16A16_FLOAT,
     DXGI_FORMAT_R10G10B10A2_UNORM,
     DXGI_FORMAT_R8G8B8A8_UNORM,
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
     DXGI_FORMAT_B8G8R8A8_UNORM,
+    WIDE,
     DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
 ];
+/// Ten bits a channel, which reach below 0 and above 1.
+const WIDE: u32 = DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM;
 const BGRA: [u32; 2] = [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB];
 const FLIP_USAGE: u32 = DXGI_USAGE_SHADER_INPUT | DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_BACK_BUFFER | DXGI_USAGE_UNORDERED_ACCESS;
 
@@ -113,7 +116,7 @@ impl Asked {
         if !(right && of_kind) {
             return Err(DXGI_ERROR_INVALID_CALL);
         }
-        let samples = d.SampleDesc.Quality == 0 && (one || formats.samples(d.Format, d.SampleDesc.Count));
+        let samples = d.SampleDesc.Quality == 0 && (one || d.Format != WIDE && formats.samples(d.Format, d.SampleDesc.Count));
         if !flips && !(OLDER_FORMATS.contains(&d.Format) && samples) || !flags_fit(d.Flags, d.Format, flips) {
             return Err(E_INVALIDARG);
         }
@@ -178,8 +181,9 @@ impl Asked {
     /// Of one that was checked.
     pub fn chain(&self) -> Result<ChainDesc, i32> {
         let d = &self.desc;
-        let (Some(format), Some(model)) = (opos_d3d_common::format(d.Format), self.model()) else { return Err(E_INVALIDARG) };
-        Ok(ChainDesc { width: d.Width, height: d.Height, format, buffers: d.BufferCount, samples: d.SampleDesc.Count, usage: d.BufferUsage, flags: d.Flags, model })
+        let made = if d.Format == WIDE { DXGI_FORMAT_R10G10B10A2_UNORM } else { d.Format };
+        let (Some(format), Some(model)) = (opos_d3d_common::format(made), self.model()) else { return Err(E_INVALIDARG) };
+        Ok(ChainDesc { width: d.Width, height: d.Height, format, number: d.Format, buffers: d.BufferCount, samples: d.SampleDesc.Count, usage: d.BufferUsage, flags: d.Flags, model })
     }
 
     /// GetDesc's structure.

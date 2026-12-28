@@ -2,8 +2,11 @@
 
 use crate::adapter::Adapter;
 use crate::answers::write;
+use crate::colors::POINTS;
 use crate::modes::{self, Modes};
+use crate::screen::Screen;
 use crate::sys::{self, Monitor, Rect};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use opos_com::{E_INVALIDARG, Guid, S_OK};
@@ -151,16 +154,30 @@ impl IDXGIOutput::Methods for Output {
 
     unsafe fn ReleaseOwnership(&self) {}
 
-    unsafe fn GetGammaControlCapabilities(&self, _out: *mut DXGI_GAMMA_CONTROL_CAPABILITIES) -> i32 {
-        DXGI_ERROR_INVALID_CALL
+    /// Gamma is a full screen's, and gone with it.
+    unsafe fn GetGammaControlCapabilities(&self, out: *mut DXGI_GAMMA_CONTROL_CAPABILITIES) -> i32 {
+        if Screen::on(self.monitor).is_none() {
+            return DXGI_ERROR_INVALID_CALL;
+        }
+        let steps = core::array::from_fn(|n| n as f32 / (POINTS - 1) as f32);
+        let all = DXGI_GAMMA_CONTROL_CAPABILITIES { ScaleAndOffsetSupported: BOOL::FALSE, MaxConvertedValue: 1.0, MinConvertedValue: 0.0, NumGammaControlPoints: POINTS as u32, ControlPointPositions: steps };
+        // SAFETY: the program's structure, or null.
+        unsafe { write(out, all, DXGI_ERROR_INVALID_CALL) }
     }
 
-    unsafe fn SetGammaControl(&self, _ramp: *const DXGI_GAMMA_CONTROL) -> i32 {
-        DXGI_ERROR_INVALID_CALL
+    unsafe fn SetGammaControl(&self, ramp: *const DXGI_GAMMA_CONTROL) -> i32 {
+        // SAFETY: as above.
+        let (Some(screen), Some(ramp)) = (Screen::on(self.monitor), unsafe { ramp.as_ref() }) else { return DXGI_ERROR_INVALID_CALL };
+        screen.set_ramp(Arc::new(ramp.GammaCurve));
+        S_OK
     }
 
-    unsafe fn GetGammaControl(&self, _ramp: *mut DXGI_GAMMA_CONTROL) -> i32 {
-        DXGI_ERROR_INVALID_CALL
+    unsafe fn GetGammaControl(&self, out: *mut DXGI_GAMMA_CONTROL) -> i32 {
+        let Some(screen) = Screen::on(self.monitor) else { return DXGI_ERROR_INVALID_CALL };
+        let grey = |v: f32| DXGI_RGB { Red: v, Green: v, Blue: v };
+        let curve = screen.ramp().map_or_else(|| core::array::from_fn(|n| grey(n as f32 / (POINTS - 1) as f32)), |ramp| *ramp);
+        // SAFETY: as above.
+        unsafe { write(out, DXGI_GAMMA_CONTROL { Scale: grey(1.0), Offset: grey(0.0), GammaCurve: curve }, DXGI_ERROR_INVALID_CALL) }
     }
 
     unsafe fn SetDisplaySurface(&self, surface: *mut c_void) -> i32 {

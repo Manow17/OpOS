@@ -1,6 +1,7 @@
 //! Chains over the software GPU and a screen nobody sees.
 
 use super::*;
+use crate::colors::POINTS;
 use crate::latency::Waitable;
 use crate::testing::{Device, Drawing};
 use crate::{Settings, default_adapter};
@@ -24,7 +25,7 @@ fn device(queue: bool) -> Arc<Drawing> {
 }
 
 fn desc(model: Model, buffers: u32) -> ChainDesc {
-    ChainDesc { width: 24, height: 9, format: Format::Rgba8Unorm, buffers, samples: 1, usage: DXGI_USAGE_RENDER_TARGET_OUTPUT, flags: 0, model }
+    ChainDesc { width: 24, height: 9, format: Format::Rgba8Unorm, number: 28, buffers, samples: 1, usage: DXGI_USAGE_RENDER_TARGET_OUTPUT, flags: 0, model }
 }
 
 fn chain(draws: &Arc<Drawing>, desc: &ChainDesc) -> Pictures {
@@ -116,6 +117,50 @@ fn a_present_again_keeps_the_buffer() {
         draw(&draws, &chain, 2);
         assert_eq!((chain.present(1, DXGI_PRESENT_DO_NOT_SEQUENCE, &[]), chain.present(1, DXGI_PRESENT_TEST, &[]), chain.count()), (S_OK, S_OK, 2));
         assert_eq!(frame_in(&draws, chain.made.texture(0)), 2, "{model:?}: the same buffer still");
+    }
+}
+
+/// What the screen gets of a level that every channel has.
+fn level_shown(draws: &Drawing, chain: &mut Pictures, level: f32) -> u32 {
+    assert_eq!(draws.clear(chain.made.texture(0), [level; 4]), S_OK);
+    assert_eq!(chain.present(1, 0, &[]), S_OK);
+    let shown = (chain.made.picture + COPIED - 1) % COPIED;
+    draws.read(chain.made.chain.texture(shown)).unwrap() & 255
+}
+
+/// Format 89: 384 of 1023 is black and 894 white.
+#[test]
+fn ten_wide_bits_come_to_eight() {
+    let draws = device(false);
+    let wide = ChainDesc { format: Format::Rgb10a2Unorm, number: DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM, ..desc(DISCARD, 1) };
+    let mut chain = chain(&draws, &wide);
+    for (number, wanted) in [(0, 0), (384, 0), (639, 128), (894, 255), (1023, 255)] {
+        assert_eq!(level_shown(&draws, &mut chain, number as f32 / 1023.0), wanted, "{number}");
+    }
+    // And as any other after a change of the format.
+    assert_eq!(chain.resize(&desc(DISCARD, 1)), S_OK);
+    assert_eq!(level_shown(&draws, &mut chain, 0.2), 51);
+}
+
+/// Of every kind and number of buffers, whose contents a ramp must not change.
+#[test]
+fn ramps_change_only_what_the_screen_gets() {
+    let draws = device(false);
+    let half = || Some(Arc::new(core::array::from_fn::<_, POINTS, _>(|n| DXGI_RGB { Red: n as f32 / 2048.0, Green: n as f32 / 2048.0, Blue: n as f32 / 2048.0 })));
+    for (model, buffers, number) in [(DISCARD, 1, 28), (SEQUENTIAL, 2, 28), (FLIP_SEQUENTIAL, 3, 28), (FLIP_DISCARD, 4, 28), (DISCARD, 1, 29)] {
+        let format = opos_d3d_common::format(number).unwrap();
+        let mut chain = chain(&draws, &ChainDesc { format, number, ..desc(model, buffers) });
+        assert_eq!((chain.present(1, 0, &[]), chain.ramp(half())), (S_OK, Ok(())));
+        assert!(chain.presented());
+        let before = chain.made.first;
+        let shown = level_shown(&draws, &mut chain, 200.0 / 255.0);
+        // (sRGB's own curve makes 229 of 200.)
+        assert_eq!(shown, if number == 28 { 100 } else { 114 }, "{model:?} x{buffers} {number}");
+        let kept = if chain.made.own.len() == 1 { 0 } else { before };
+        assert_eq!(draws.read(&chain.made.own[kept]).unwrap() & 255, if number == 28 { 200 } else { 229 }, "{model:?}: the program's own");
+        assert_eq!(chain.ramp(None), Ok(()));
+        assert_eq!(level_shown(&draws, &mut chain, 0.2), if number == 28 { 51 } else { 124 }, "{model:?}: without it again");
+        assert_eq!((chain.count(), chain.index()), (3, 0));
     }
 }
 

@@ -89,6 +89,20 @@ int main() {
         return d.Width == (UINT)W && d.Height == (UINT)H;
     });
     act("shown", [&] { return S->Present(1, 0); });
+    auto gamma = [&](float top) {
+        static DXGI_GAMMA_CONTROL ramp;
+        IDXGIOutput *output = nullptr;
+        BOOL full;
+        for (int i = 0; i < 1025; i++) ramp.GammaCurve[i] = {top * i / 1024, top * i / 1024, top * i / 1024};
+        S->GetFullscreenState(&full, &output);
+        const HRESULT code = output ? output->SetGammaControl(&ramp) : E_FAIL;
+        drop(output);
+        return code;
+    };
+    act("darker", [&] { return gamma(0.5f); });
+    act("shown", [&] { return S->Present(1, 0); });
+    act("as before", [&] { return gamma(1); });
+    act("shown", [&] { return S->Present(1, 0); });
     act("again full screen", [&] { return S->SetFullscreenState(TRUE, nullptr); });
     act("a window", [&] { return S->SetFullscreenState(FALSE, nullptr); });
     fact("it says so", [&] { return !is_full(); });

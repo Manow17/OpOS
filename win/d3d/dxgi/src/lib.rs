@@ -8,6 +8,7 @@
 //! * `asked.rs`: which chains Windows makes, and how it refuses the others;
 //! * `swap.rs`: the chain as programs hold it; `pictures.rs`: its buffers and
 //!   their way to the screen; `latency.rs`: how many may be on it;
+//! * `colors.rs`: format 89 and gamma ramps, drawn in on that way;
 //! * `screen.rs`: full screen, a window over all of it; `hooks.rs`: Alt+Enter;
 //! * `testing.rs`: a device to try chains with, on the host alone;
 //! * `answers.rs`, `com.rs`, `events.rs`, `sys.rs`: errors and out pointers,
@@ -24,6 +25,7 @@ extern crate std;
 mod answers;
 mod adapter;
 mod asked;
+mod colors;
 mod com;
 mod device;
 mod draws;

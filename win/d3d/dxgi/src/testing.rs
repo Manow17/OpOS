@@ -85,6 +85,7 @@ impl Device {
         }))
     }
 
+    #[cfg(test)]
     pub fn draws(&self) -> &Arc<Drawing> {
         &self.draws
     }
@@ -196,7 +197,7 @@ impl Buffer {
             counts: Counts::new(),
             views: AtomicU32::new(0),
             picture: Lock::new(texture.clone()),
-            format: desc.format as u32,
+            format: desc.number,
         })
     }
 

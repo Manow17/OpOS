@@ -31,7 +31,7 @@ static void kind_of(Device &device, DXGI_SWAP_EFFECT kind, UINT made_with) {
     size("sixteen", 16, 20, 10, 0, made_with);
     size("seventeen", 17, 20, 10, 0, made_with);
     size("two again", 2, 20, 10, 0, made_with);
-    for (UINT format : {87, 10, 24, 29, 91, 61, 2, 28}) {
+    for (UINT format : {87, 10, 24, 29, 91, 89, 61, 2, 28}) {
         char text[40];
         sprintf_s(text, "format %u", format);
         size(text, 0, 32, 16, format, made_with);

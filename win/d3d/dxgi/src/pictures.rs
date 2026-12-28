@@ -10,6 +10,7 @@
 //! DISCARD go round. Direct3D 12 gets an object for each; before it, object
 //! `i` is the `i`-th from the one to draw into, and its picture changes.
 
+use crate::colors::{Colors, Ramp};
 use crate::latency::Pace;
 use crate::{BackBuffer, ChainDesc, Draws, Model, Presents, code, sys};
 use alloc::boxed::Box;
@@ -17,7 +18,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use opos_com::S_OK;
 use opos_d3d_abi::dxgi::*;
-use opos_gpu::{Chain, List, Shown};
+use opos_d3d_common::Gpu;
+use opos_gpu::{Chain, Fence, List, Shown};
 use opos_gputypes::{Area, Command, Dimension, Error, Format, Part, Texture, TextureDesc, Use, usage};
 use opos_winabi::gpu::MAX_BUFFERS;
 
@@ -41,6 +43,7 @@ pub struct Pictures {
     window: usize,
     desc: ChainDesc,
     made: Made,
+    colors: Colors,
     /// Presents since it was made, sizes and all.
     count: u32,
 }
@@ -58,7 +61,10 @@ struct Made {
     fixed: bool,
     /// The texture that is drawn into.
     first: usize,
+    /// The kernel chain's.
     presents: u64,
+    /// There was a present since the size was set.
+    seen: bool,
 }
 
 impl Made {
@@ -66,14 +72,14 @@ impl Made {
         let direct = desc.model.flips() && desc.buffers <= MAX_BUFFERS as u32;
         let device = &draws.gpu().device;
         let shown = if direct { desc.buffers } else { COPIED };
-        let mut chain = device.chain(window, desc.width, desc.height, on_screen(desc.format), shown).map_err(code)?;
+        let mut chain = device.chain(window, desc.width, desc.height, on_screen(desc), shown).map_err(code)?;
         let picture = chain.next().map_err(code)?;
         let own = if direct { Vec::new() } else { textures(draws, desc).map_err(code)? };
         let all: Vec<Texture> = if direct { (0..shown).map(|i| chain.texture(i).clone()).collect() } else { own.clone() };
         let mut objects: Vec<_> = draws.buffers(&all, desc)?.into_iter().map(Some).collect();
         let fixed = objects.len() > 1;
         objects.resize_with(desc.buffers as usize, || None);
-        Ok(Made { chain, picture, own, objects, fixed, first: 0, presents: 0 })
+        Ok(Made { chain, picture, own, objects, fixed, first: 0, presents: 0, seen: false })
     }
 
     fn texture(&self, buffer: usize) -> &Texture {
@@ -97,14 +103,30 @@ impl Made {
         }
     }
 
+    /// The program's textures stay, and are copied from now on into a new
+    /// chain's: another chain took the window, or the colours change.
+    fn copied(&mut self, draws: &dyn Draws, window: usize, desc: &ChainDesc) -> Result<(), i32> {
+        let mut chain = draws.gpu().device.chain(window, desc.width, desc.height, on_screen(desc), COPIED).map_err(code)?;
+        self.picture = chain.next().map_err(code)?;
+        if self.own.is_empty() {
+            self.own = (0..self.objects.len()).map(|i| self.chain.texture(i as u32).clone()).collect();
+        }
+        (self.chain, self.presents) = (chain, 0);
+        Ok(())
+    }
+
     /// The last commands of a frame: its picture is ready for the screen.
-    fn record(&self, list: &mut List, desc: &ChainDesc) {
+    fn record(&self, list: &mut List, desc: &ChainDesc, colors: &mut Colors, gpu: &Gpu) -> Result<(), Error> {
         let turn = |texture: &Texture, before, after| Command::Barrier { buffer: None, texture: Some(texture.clone()), before, after };
         let part = |texture: &Texture| Part { texture: texture.clone(), mip: 0, layer: 0, plane: 0 };
         let to = self.chain.texture(self.picture);
         let Some(from) = self.own.get(self.first) else {
-            return list.push(turn(to, Use::Common, Use::Screen));
+            list.push(turn(to, Use::Common, Use::Screen));
+            return Ok(());
         };
+        if colors.change() {
+            return colors.draw(gpu, list, (from, plain(desc.format)), to);
+        }
         list.push(turn(from, Use::Common, Use::CopyFrom));
         list.push(turn(to, Use::Common, Use::CopyTo));
         let area = Area { x0: 0, y0: 0, z0: 0, x1: desc.width, y1: desc.height, z1: 1 };
@@ -114,11 +136,17 @@ impl Made {
         });
         list.push(turn(to, Use::CopyTo, Use::Screen));
         list.push(turn(from, Use::CopyFrom, Use::Common));
+        Ok(())
     }
 }
 
+/// The format of the chain's pictures.
+fn on_screen(desc: &ChainDesc) -> Format {
+    if desc.number == DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM { Format::Bgra8Unorm } else { plain(desc.format) }
+}
+
 /// The screen takes what sRGB's formats hold as it is.
-fn on_screen(format: Format) -> Format {
+fn plain(format: Format) -> Format {
     match format {
         Format::Rgba8Srgb => Format::Rgba8Unorm,
         Format::Bgra8Srgb => Format::Bgra8Unorm,
@@ -139,7 +167,8 @@ fn textures(draws: &dyn Draws, desc: &ChainDesc) -> Result<Vec<Texture>, Error> 
 impl Pictures {
     pub fn new(draws: Arc<dyn Draws>, pace: Pace, window: usize, desc: &ChainDesc) -> Result<Pictures, i32> {
         let made = Made::new(&*draws, window, desc)?;
-        Ok(Pictures { draws, pace, window, desc: *desc, made, count: 0 })
+        let colors = Colors::new(draws.gpu(), desc.number);
+        Ok(Pictures { draws, pace, window, desc: *desc, made, colors, count: 0 })
     }
 
     pub fn pace(&self) -> &Pace {
@@ -153,7 +182,7 @@ impl Pictures {
 
     /// Whether there was a present since its size was set.
     pub fn presented(&self) -> bool {
-        self.made.presents != 0
+        self.made.seen
     }
 
     /// The buffer to draw into, as programs count.
@@ -164,6 +193,34 @@ impl Pictures {
     /// From now on another queue of the device's shows them.
     pub fn draw_with(&mut self, draws: Arc<dyn Draws>) {
         self.draws = draws;
+        self.colors.forget(self.draws.gpu());
+    }
+
+    /// The ramp of the screen it fills. (Not of light: floats stay.)
+    pub fn ramp(&mut self, ramp: Option<Arc<Ramp>>) -> Result<(), i32> {
+        let ramp = ramp.filter(|_| self.desc.format != Format::Rgba16Float);
+        if self.colors.set(ramp) && self.colors.change() && self.made.own.is_empty() {
+            self.over();
+            self.made.copied(&*self.draws, self.window, &self.desc)?;
+        }
+        Ok(())
+    }
+
+    /// The kernel's chain gives nothing back any more.
+    fn over(&self) {
+        if let Some(waitable) = self.pace.waitable() {
+            waitable.over();
+        }
+    }
+
+    /// Ends what was drawn with the frame's last commands.
+    fn finish(&mut self) -> Result<(Fence, u64), i32> {
+        let (made, desc, colors, gpu) = (&self.made, &self.desc, &mut self.colors, self.draws.gpu());
+        let mut recorded = Ok(());
+        let (fence, value) = self.draws.finish(&mut |list| recorded = made.record(list, desc, colors, gpu))?;
+        recorded.map_err(code)?;
+        colors.submitted(&fence, value);
+        Ok((fence, value))
     }
 
     /// GetFrameStatistics', of the picture on the screen; none yet: `None`.
@@ -221,9 +278,8 @@ impl Pictures {
 
     /// Gives the kernel the picture; `turns`: the next buffer follows.
     fn show(&mut self, interval: u32, damage: &[[i32; 4]], turns: bool) -> Result<(), i32> {
-        let (made, desc) = (&mut self.made, &self.desc);
-        let (fence, value) = self.draws.finish(&mut |list| made.record(list, desc))?;
-        if let Err(why) = made.chain.present_part(made.picture, (&fence, value), interval, damage) {
+        let (mut fence, mut value) = self.finish()?;
+        if let Err(why) = self.made.chain.present_part(self.made.picture, (&fence, value), interval, damage) {
             if sys::IsWindow(self.window) == 0 {
                 // Presents to a window that is gone succeed.
                 if let Some(waitable) = self.pace.waitable() {
@@ -231,25 +287,23 @@ impl Pictures {
                 }
                 return Ok(());
             }
-            if made.own.is_empty() || matches!(why, Error::Lost) {
+            if self.made.own.is_empty() || matches!(why, Error::Lost) {
                 return Err(code(why));
             }
             // Another chain took the window; this one takes it back.
-            let device = &self.draws.gpu().device;
-            let mut chain = device.chain(self.window, desc.width, desc.height, on_screen(desc.format), COPIED).map_err(code)?;
-            made.picture = chain.next().map_err(code)?;
-            made.chain = chain;
-            made.presents = 0;
-            let (fence, value) = self.draws.finish(&mut |list| made.record(list, desc))?;
-            made.chain.present_part(made.picture, (&fence, value), interval, &[]).map_err(code)?;
+            self.made.copied(&*self.draws, self.window, &self.desc)?;
+            (fence, value) = self.finish()?;
+            self.made.chain.present_part(self.made.picture, (&fence, value), interval, &[]).map_err(code)?;
         }
+        let made = &mut self.made;
         made.presents += 1;
+        made.seen = true;
         if let Some(waitable) = self.pace.waitable() {
             waitable.presented(made.presents, (fence, value), made.chain.released());
         }
         made.picture = made.chain.next().map_err(code)?;
         if turns {
-            made.turn(desc.model.flips());
+            made.turn(self.desc.model.flips());
         }
         Ok(())
     }
@@ -294,10 +348,11 @@ impl Presents for Pictures {
             Ok(made) => made,
             Err(why) => return why,
         };
-        if let Some(waitable) = self.pace.waitable() {
-            waitable.over();
-        }
+        self.over();
         self.unbind();
+        if self.desc.number != desc.number {
+            self.colors = Colors::new(self.draws.gpu(), desc.number);
+        }
         (self.made, self.desc) = (made, *desc);
         S_OK
     }

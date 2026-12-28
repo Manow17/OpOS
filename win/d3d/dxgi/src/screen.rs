@@ -2,6 +2,9 @@
 //! it is in front. The desktop's mode stays.
 
 use crate::sys::{self, *};
+use crate::colors::Ramp;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use opos_d3d_common::Lock;
 
 const GWL_STYLE: i32 = -16;
@@ -32,7 +35,12 @@ pub struct Screen {
     pub window: usize,
     /// While it is full screen.
     full: Lock<Option<Before>>,
+    /// Its monitor's gamma ramp, as long.
+    ramp: Lock<Option<Arc<Ramp>>>,
 }
+
+/// Those that are or were full screen, for the outputs to find.
+static FULL: Lock<Vec<Weak<Screen>>> = Lock::new(Vec::new());
 
 /// What the window goes back to.
 #[derive(Clone, Copy)]
@@ -46,7 +54,21 @@ struct Before {
 
 impl Screen {
     pub fn new(window: usize) -> Screen {
-        Screen { window, full: Lock::new(None) }
+        Screen { window, full: Lock::new(None), ramp: Lock::new(None) }
+    }
+
+    /// The one that fills a monitor.
+    pub fn on(monitor: usize) -> Option<Arc<Screen>> {
+        let all: Vec<Arc<Screen>> = FULL.lock().iter().filter_map(Weak::upgrade).collect();
+        all.into_iter().find(|s| s.monitor() == Some(monitor))
+    }
+
+    pub fn ramp(&self) -> Option<Arc<Ramp>> {
+        self.ramp.lock().clone()
+    }
+
+    pub fn set_ramp(&self, ramp: Arc<Ramp>) {
+        *self.ramp.lock() = Some(ramp);
     }
 
     /// The monitor it fills.
@@ -55,7 +77,7 @@ impl Screen {
     }
 
     /// `monitor`: 0 for the one the window is on.
-    pub fn enter(&self, monitor: usize) {
+    pub fn enter(self: &Arc<Screen>, monitor: usize) {
         const NEAREST: u32 = 2;
         let monitor = if monitor != 0 { monitor } else { sys::MonitorFromWindow(self.window, NEAREST) };
         let Some(about) = crate::output::about(monitor) else { return };
@@ -72,6 +94,11 @@ impl Screen {
             let before = full.unwrap_or(Before { style, more, place, monitor, on_top: true });
             *full = Some(Before { monitor, on_top: true, ..before });
         }
+        {
+            let mut all = FULL.lock();
+            all.retain(|s| s.strong_count() > 0 && s.as_ptr() != Arc::as_ptr(self));
+            all.push(Arc::downgrade(self));
+        }
         self.shape(style & !FRAME | WS_POPUP | WS_VISIBLE, more & !MORE_FRAME);
         self.put(HWND_TOPMOST, about.whole, SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
         sys::SetForegroundWindow(self.window);
@@ -79,12 +106,13 @@ impl Screen {
 
     pub fn leave(&self) {
         let Some(before) = self.full.lock().take() else { return };
+        *self.ramp.lock() = None;
         self.shape(before.style | WS_VISIBLE, before.more & !TOPMOST);
         let after = if before.more & TOPMOST != 0 { HWND_TOPMOST } else { HWND_NOTOPMOST };
         self.put(after, before.place, SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
     }
 
-    pub fn toggle(&self) {
+    pub fn toggle(self: &Arc<Screen>) {
         if self.monitor().is_some() { self.leave() } else { self.enter(0) }
     }
 
