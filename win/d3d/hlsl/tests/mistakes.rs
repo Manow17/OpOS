@@ -1,7 +1,7 @@
 //! What is wrong with a shader is said with the number, line and column
 //! that Microsoft's compiler says it with.
 //!
-//! `mistakes.txt` is the output of `win/tests/d3d/hlsl/facts.cpp -m`.
+//! `mistakes.txt` is the output of `win/d3d/hlsl/windows/facts.cpp -m`.
 
 mod common;
 
