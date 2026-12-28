@@ -5,7 +5,8 @@ is to run Windows software and games, with its own desktop and its own web
 browser. Every line that ships in the OS image is written for this project:
 no Linux, BSD or other kernel code, and no third-party crates.
 
-> **Current state: Phase 7 (audio and game input) is complete.**
+> **Current state: Phase 8 (GPU) is complete but for its first start on a
+> real chip; Phase 9 (Direct3D and Game Mode) is in progress.**
 > OpOS boots from its own UEFI loader into a 64-bit SMP kernel
 > with a preemptive, tickless scheduler, with drivers for SATA (AHCI), NVMe,
 > virtio and USB disks, its own journaling file system (OpFS) and FAT, and it
@@ -44,7 +45,10 @@ no Linux, BSD or other kernel code, and no third-party crates.
 > WASAPI, waveOut, DirectSound and XAudio2, with the COM they need; HID,
 > Xbox 360 and Xbox One controllers through XInput, DirectInput and raw
 > input, with rumble; and a volume panel, volume keys and system sounds.
-> **Not yet:** GPU acceleration, TLS, real hardware (OpOS has only
+> Graphics: a graphics layer of its own over a software GPU, virtio-gpu and
+> a driver for Intel's Xe-LP chips (run on a model of one so far), its own
+> shader form with compilers, and the desktop drawn through it.
+> **Not yet:** Direct3D, TLS, real hardware (OpOS has only
 > run in QEMU; [A real PC](#a-real-pc) says how to try).
 > [STATUS.md](STATUS.md) lists exactly what works, what is partial and what
 > is missing. [docs/ROADMAP.md](docs/ROADMAP.md) shows the order of the

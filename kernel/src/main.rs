@@ -54,7 +54,7 @@ use core::sync::atomic::Ordering;
 use opos_bootinfo::BootInfo;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PHASE: &str = "Phase 5: desktop (in progress)";
+pub const PHASE: &str = "Phase 9: Direct3D and Game Mode (in progress)";
 
 /// Entry point, jumped to by the OpOS UEFI loader (see `opos_bootinfo`).
 #[unsafe(no_mangle)]
