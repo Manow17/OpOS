@@ -4,6 +4,7 @@
 use crate::tree::{Binary, Known, Unary};
 use crate::types::{Scalar, Shape, Ty, Types};
 use alloc::vec::Vec;
+use opos_rtl::math;
 use opos_shader::{Bin, Cmp, Conv, Type, Un, arith};
 
 /// The form's type for a kind of number.
@@ -161,9 +162,10 @@ pub fn binary(op: Binary, s: Scalar, a: u64, b: u64) -> Option<u64> {
         return Some(if turn { arith::compare(cmp, t, b, a) } else { arith::compare(cmp, t, a, b) }.into());
     }
     if op == Binary::Rem && s.is_float() {
+        // Not `%`: that calls a C runtime, and opd3d.dll has none.
         return Some(match t {
-            Type::F64 => (f64::from_bits(a) % f64::from_bits(b)).to_bits(),
-            _ => (f32::from_bits(a as u32) % f32::from_bits(b as u32)).to_bits().into(),
+            Type::F64 => math::fmod(f64::from_bits(a), f64::from_bits(b)).0.to_bits(),
+            _ => math::fmodf(f32::from_bits(a as u32), f32::from_bits(b as u32)).0.to_bits().into(),
         });
     }
     if matches!(op, Binary::Div | Binary::Rem) && s.is_whole() && b == 0 {

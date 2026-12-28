@@ -14,10 +14,12 @@ const FILES: [(&str, &str); 5] = [
 
 /// The text without its first `#line`, or the messages.
 fn answer(source: &str, defines: &[(&str, &str)]) -> String {
-    let mut include = |name: &str, _: bool| FILES.iter().find(|f| f.0 == name).map(|f| f.1.as_bytes().to_vec());
-    let made = preprocess(&mut Input { source: source.as_bytes(), name: "f", defines, include: &mut include, entry: "main", profile: "ps_5_0", flags: 0 });
+    let mut include = |name: &str, _: bool, _: usize| FILES.iter().find(|f| f.0 == name).map(|f| f.1.as_bytes().to_vec());
+    let made = preprocess(&mut Input { source: source.as_bytes(), name: "f", defines, include: Some(&mut include), entry: "main", profile: "ps_5_0", flags: 0 });
     match made {
-        Ok(text) => {
+        // Here every message counts.
+        Ok((_, messages)) if messages.contains("error") => messages,
+        Ok((text, _)) => {
             let text = String::from_utf8(text).unwrap();
             text.strip_prefix("#line 1 \"f\"\n").unwrap_or(&text).into()
         }
@@ -258,8 +260,8 @@ fn limits() {
         assert!(answer(&source, &[]).contains("error X15"), "{}", &source[..40]);
     }
 
-    let mut include = |name: &str, _: bool| Some(format!("#include \"{name}\"\n").into_bytes());
-    let made = preprocess(&mut Input { source: b"#include \"x\"", name: "f", defines: &[], include: &mut include, entry: "main", profile: "ps_5_0", flags: 0 });
+    let mut include = |name: &str, _: bool, _: usize| Some(format!("#include \"{name}\"\n").into_bytes());
+    let made = preprocess(&mut Input { source: b"#include \"x\"", name: "f", defines: &[], include: Some(&mut include), entry: "main", profile: "ps_5_0", flags: 0 });
     assert_eq!(made.unwrap_err(), "x(1,10-12): error X1506: too many nested #includes\n");
 }
 
@@ -289,7 +291,7 @@ fn any_bytes() {
                 set[(n >> 16) as usize % set.len()]
             })
             .collect();
-        let mut include = |_: &str, _: bool| None;
-        let _ = preprocess(&mut Input { source: &source, name: "f", defines: &[], include: &mut include, entry: "main", profile: "ps_5_0", flags: 0 });
+        let mut include = |_: &str, _: bool, _: usize| None;
+        let _ = preprocess(&mut Input { source: &source, name: "f", defines: &[], include: Some(&mut include), entry: "main", profile: "ps_5_0", flags: 0 });
     }
 }

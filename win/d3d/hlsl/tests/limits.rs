@@ -50,8 +50,8 @@ const LONG: Duration = Duration::from_secs(if cfg!(debug_assertions) { 40 } else
 fn ask(source: &str) -> String {
     let work = || {
         let begun = Instant::now();
-        let mut include = |_: &str, _| Some(b"#include \"itself\"\n".to_vec());
-        let mut input = Input { source: source.as_bytes(), name: "f", defines: &[], include: &mut include, entry: "main", profile: "ps_5_0", flags: 0 };
+        let mut include = |_: &str, _: bool, _: usize| Some(b"#include \"itself\"\n".to_vec());
+        let mut input = Input { source: source.as_bytes(), name: "f", defines: &[], include: Some(&mut include), entry: "main", profile: "ps_5_0", flags: 0 };
         let _ = preprocess(&mut input);
         let said = match read(&mut input) {
             Ok(_) => String::new(),

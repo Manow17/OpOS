@@ -1,6 +1,7 @@
 """Packs what WARP and Windows's compiler said into win/d3d/hlsl/tests/data, for tests without Windows.
 
     python pack.py <facts.txt> <mistakes.txt> <folder of the judge>...
+    python pack.py --random <folder of random.py>       only random shaders, one behind the other
 
 Of each shader and model it keeps one record, without bytecode, and only if every way to
 compile it gave the same. README.md has the formats.
@@ -67,14 +68,20 @@ def warp(folders):
     return out
 
 
+def store(name, data):
+    packed = struct.pack("<I", len(data)) + zlib.compress(data, 9)
+    (DATA / f"{name}.z").write_bytes(packed)
+    print(f"{name}: {len(data)} bytes, packed {len(packed)}")
+
+
 def main():
+    if sys.argv[1] == "--random":
+        return store("random", b"\0".join(f.read_bytes().replace(b"\r\n", b"\n") for f in sorted(Path(sys.argv[2]).glob("*.hlsl"))))
     facts, mistakes, *folders = map(Path, sys.argv[1:])
     text = lambda path: path.read_bytes().replace(b"\r\n", b"\n")
     DATA.mkdir(parents=True, exist_ok=True)
     for name, data in ("warp", warp(folders)), ("facts.txt", text(facts)), ("mistakes.txt", text(mistakes)):
-        packed = struct.pack("<I", len(data)) + zlib.compress(data, 9)
-        (DATA / f"{name}.z").write_bytes(packed)
-        print(f"{name}: {len(data)} bytes, packed {len(packed)}")
+        store(name, data)
 
 
 if __name__ == "__main__":

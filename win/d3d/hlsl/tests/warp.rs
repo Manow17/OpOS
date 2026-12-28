@@ -1,5 +1,6 @@
 //! Shaders of our own do through this compiler and the interpreter what
-//! Microsoft's compiler made of them does on WARP.
+//! Microsoft's compiler made of them does on WARP: as the front gives them, and
+//! as `opos-dxbc` reads the DXBC that is written of them.
 //!
 //! `win/tests/d3d/hlsl/README.md` says how ours were recorded; the shaders of
 //! `opos-dxbc` (`gpu/d3d/dxbc/windows/README.md`), whose world all of them find,
@@ -8,24 +9,17 @@
 mod common;
 #[path = "../../../../gpu/d3d/dxbc/tests/common/mod.rs"]
 mod recorded;
+#[path = "common/same.rs"]
+mod same;
 
-use common::{Asked, all, folder, read_packed};
-use recorded::compare::differences;
+use common::{Asked, all, folder, profiles_of, read_packed};
+use same::{compare, shader};
 use recorded::record::{Case, Chunks, cases_of, unpack, world_of};
 use recorded::run::{play, stride};
 use recorded::world::{DATA, World};
-use opos_gputypes::front::{Class, Front, Where};
+use opos_gputypes::front::{Class, Front, Places, Where};
 use opos_hlsl::Unit;
 use std::path::{Path, PathBuf};
-
-/// Where fxc's ways to compile a shader differ from each other: a word is right
-/// if one of them has it. 90 words in all.
-const EITHER: [&str; 4] = [
-    "cs float-compare", // optimized, `!(a < b)` is `a >= b`, of a NaN too
-    "cs float-dot",     // the sign of a 0
-    "cs half",          // the sign of a 0
-    "cs int-compare",   // optimized, `a < b || !(u < v)` is always true, as if both had signs
-];
 
 fn dxbc() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../gpu/d3d/dxbc")
@@ -47,10 +41,13 @@ fn run(unit: Unit, case: &Case, start: &Chunks) -> Chunks {
     play(Front { shader: unit.shader, patch: unit.patch, data: unit.data }, &unit.facts, world, case, start)
 }
 
-/// Stage, name and model of a case, whatever way it was compiled.
-fn shader(case: &Case) -> [&str; 3] {
-    let mut words = case.name.split(' ');
-    [(); 3].map(|_| words.next().unwrap_or_default())
+/// The same after it was DXBC.
+fn written(unit: &Unit) -> Result<Unit, String> {
+    let bytes = opos_hlsl::write(unit)?;
+    let program = opos_dxbc::parse(&bytes).map_err(|e| format!("not read again: {e:?}"))?;
+    let bindings = unit.bindings();
+    let front = program.translate(&Places { bindings: &bindings, zero: None, data: Some(opos_hlsl::DATA), fused: false }).map_err(|e| format!("not translated: {e:?}"))?;
+    Ok(Unit { shader: front.shader, patch: front.patch, data: front.data, ..unit.clone() })
 }
 
 fn check(shaders: &Path, all: &[Case], case: &Case, start: &Chunks) -> Option<String> {
@@ -58,21 +55,15 @@ fn check(shaders: &Path, all: &[Case], case: &Case, start: &Chunks) -> Option<St
     let file = format!("{stage}-{name}.hlsl");
     // Not in either: bytecode that no HLSL says.
     let file = [shaders.join(&file), folder().join("programs").join(file)].into_iter().find(|f| f.exists())?;
-    let ours = match Asked::of(&file, &format!("{stage}_{model}")).read() {
-        Ok((unit, _)) => run(unit, case, start),
+    let unit = match Asked::of(&file, &format!("{stage}_{model}")).read() {
+        Ok((unit, _)) => unit,
         Err(e) => return Some(format!("{}: {}", case.name, e.trim_end())),
     };
-    let mut d = differences(case, &ours, start);
-    let either = EITHER.contains(&&format!("{stage} {name}")[..]);
-    for other in all.iter().filter(|c| either && shader(c)[..2] == shader(case)[..2] && c.samples == case.samples) {
-        if d.is_empty() {
-            break;
-        }
-        let wrong = differences(other, &ours, start);
-        d.retain(|x| wrong.iter().any(|y| (x.0, x.1, x.2) == (y.0, y.1, y.2)));
-    }
-    let first = d.iter().take(4).map(|&(kind, n, k, a, b)| format!(" {kind}{n}[{k}] {a:#x} not {b:#x} ({} {})", f32::from_bits(a), f32::from_bits(b)));
-    (!d.is_empty()).then(|| format!("{}: {} words differ:{}", case.name, d.len(), first.collect::<String>()))
+    let again = match written(&unit) {
+        Ok(again) => again,
+        Err(e) => return Some(format!("{}: written: {}", case.name, e.trim_end())),
+    };
+    compare(all, case, run(unit, case, start), start).or_else(|| compare(all, case, run(again, case, start), start).map(|e| format!("written: {e}")))
 }
 
 fn same_as_warp(shaders: &Path, start: &Chunks, cases: &[Case]) {
@@ -93,6 +84,27 @@ fn our_shaders() {
         None => (unpack(&dxbc().join("tests/data/world.z")), read_packed("warp")),
     };
     same_as_warp(&shaders, &world_of(&start), &cases_of(&cases));
+}
+
+/// What was DXBC in between does the same, bit for bit.
+#[test]
+fn random_shaders() {
+    let start = world_of(&unpack(&dxbc().join("tests/data/world.z")));
+    let packed = read_packed("random");
+    let sources: Vec<(usize, &[u8])> = packed.split(|&b| b == 0).enumerate().collect();
+    assert!(sources.len() >= 60);
+    let wrong = all(&sources, |&(n, source)| {
+        let one = |profile: String| {
+            let case = Case { name: format!("{n} {profile}"), samples: 1, inexact: false, code: Vec::new(), chunks: Chunks::new() };
+            let (unit, _) = Asked::text(Path::new("random.hlsl"), source.to_vec(), &profile).read()?;
+            let again = written(&unit)?;
+            let [front, dxbc] = [unit, again].map(|u| run(u, &case, &start));
+            assert!(!front.is_empty());
+            if front == dxbc { Ok(()) } else { Err("DXBC does something else".to_string()) }.map_err(|e| format!("{}: {e}", case.name))
+        };
+        profiles_of(source).into_iter().find_map(|p| one(p).err())
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]

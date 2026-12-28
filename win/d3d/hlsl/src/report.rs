@@ -111,6 +111,9 @@ impl Report {
         if treat == Some(Treat::Silent) || !self.said.insert(place) {
             return Ok(());
         }
+        if self.strict {
+            self.line(at, "error", 3129, format_args!("warning treated as error"));
+        }
         if self.strict || treat == Some(Treat::Error) {
             return Err(self.error(at, number, words));
         }

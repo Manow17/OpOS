@@ -61,8 +61,15 @@ Each file is the size of its content (4 bytes, little endian) and then zlib.
       flags HEX requires HEX sample 0|1
 
   The numbers are those of `d3dcommon.h` and `d3d12shader.h`.
+- `random.z` has 60 sources of `random.py` (seed 61) with a 0 between them, for what needs no Windows: they do
+  the same as the front gives them and after they were DXBC. `python pack.py --random <folder>` made it.
 - `mistakes.txt.z` is what `facts -m` prints for `mistakes/`: the `==` line, the messages, and
   `compiles` or `fails` with the HRESULT.
+
+## Ours on WARP
+
+What the DXBC of `opos-hlsl` does on WARP itself is a test of `opos-d3d-compiler`: `win/d3d/compiler/tests/warp.rs`
+says how it is judged, which a change of the compiler or a new shader makes necessary again.
 
 ## Random shaders
 
