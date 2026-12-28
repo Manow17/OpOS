@@ -8,10 +8,42 @@ use core::ffi::c_void;
 use opos_com::Guid;
 use opos_d3d_abi::d3d11::*;
 use opos_d3d_abi::{Face, Held, Object};
+use opos_d3d_dxgi::Source;
 
 /// What a query has counted so far.
 #[derive(Default)]
 pub struct Progress;
+
+/// Whom a swap chain of the device's draws with.
+pub(crate) fn source(_device: &Device) -> Option<Source> {
+    None
+}
+
+/// All that is bound to a context, to be exchanged as one.
+pub struct ContextState {
+    pub child: Child,
+    face: Face<ID3DDeviceContextState::Table>,
+    /// D3D_FEATURE_LEVEL.
+    pub level: u32,
+    /// The context behaves as Direct3D 10's.
+    pub ten: bool,
+}
+
+static STATE: ID3DDeviceContextState::Table = ID3DDeviceContextState::Of::<ContextState>::TABLE;
+
+impl ContextState {
+    pub fn new(device: &Device, level: u32, ten: bool) -> Held<ContextState> {
+        Held::new(|at| ContextState { child: Child::new(device), face: Face::new(&STATE, at), level, ten })
+    }
+}
+
+child! { ContextState { face: ID3DDeviceContextState } }
+impl ID3DDeviceContextState::Methods for ContextState {}
+impl Class for ContextState {
+    fn is(table: *const c_void) -> bool {
+        same(table, &STATE)
+    }
+}
 
 /// The immediate context, or a deferred one.
 pub struct Context {

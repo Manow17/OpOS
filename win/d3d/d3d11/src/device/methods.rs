@@ -2,7 +2,7 @@
 
 use super::Device;
 use crate::child::{give_some, private_data, put};
-use crate::context::Context;
+use crate::context::{self, Context, ContextState};
 use crate::layout::InputLayout;
 use crate::linkage::Linkage;
 use crate::query::{Query, newer};
@@ -15,9 +15,12 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use opos_com::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, Guid};
+use opos_d3d_abi::common::D3D_FEATURE_LEVEL;
+use opos_d3d_abi::d3d10::ID3D10Device1;
 use opos_d3d_abi::d3d11::*;
 use opos_d3d_abi::dxgi::*;
-use opos_d3d_abi::{BOOL, Held, Object, S_OK};
+use opos_d3d_abi::{BOOL, Held, IID_IUNKNOWN, Object, S_OK};
+use opos_d3d_dxgi::{IDrawsSource, Source};
 use opos_gputypes::shader::Stage;
 
 impl Device {
@@ -62,6 +65,13 @@ impl Device {
             Err(code) => code,
         }
     }
+}
+
+/// Whether a context state for this interface is Direct3D 10's; None: there is
+/// no such state.
+fn state_of_ten(like: &Guid) -> Option<bool> {
+    let known = |iids: &[Guid]| iids.contains(like) && *like != IID_IUNKNOWN;
+    known(ID3D10Device1::IIDS).then_some(true).or(known(ID3D11Device5::IIDS).then_some(false))
 }
 
 /// Makes an object for the program. Without a place for it a description is
@@ -278,6 +288,26 @@ impl ID3D11Device1::Methods for Device {
     creates! {
         CreateBlendState1(desc: D3D11_BLEND_DESC1) -> ID3D11BlendState1 = BlendState::get;
         CreateRasterizerState1(desc: D3D11_RASTERIZER_DESC1) -> ID3D11RasterizerState1 = |device, desc| RasterState::get(device, &raster::newest(desc));
+    }
+    unsafe fn CreateDeviceContextState(&self, flags: u32, levels: *const D3D_FEATURE_LEVEL, count: u32, sdk: u32, like: *const Guid, chosen: *mut D3D_FEATURE_LEVEL, out: *mut *mut c_void) -> i32 {
+        // SAFETY: the program's pointers.
+        unsafe {
+            let ten = like.as_ref().and_then(state_of_ten);
+            let level = match (ten, list(levels, count)) {
+                (Some(ten), Ok(levels)) if sdk == D3D11_SDK_VERSION => self.state_level(flags, &levels, ten),
+                _ => Err(E_INVALIDARG),
+            };
+            put(chosen, level.unwrap_or(0));
+            hand(&ID3DDeviceContextState::IIDS[0], out, || Ok(ContextState::new(self, level?, ten == Some(true))))
+        }
+    }
+}
+
+/// What DXGI asks of a device that a program gives it.
+impl IDrawsSource::Methods for Device {
+    unsafe fn Source(&self, out: *mut Option<Source>) -> i32 {
+        // SAFETY: DXGI's own place.
+        unsafe { put(out, context::source(self)) }
     }
 }
 

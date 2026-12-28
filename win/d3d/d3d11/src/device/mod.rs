@@ -19,7 +19,7 @@ use opos_d3d_abi::d3d11::*;
 use opos_d3d_abi::dxgi::*;
 use opos_d3d_abi::{Counts, Face, Held, Object, S_OK};
 use opos_d3d_common::{Gpu, Lock, Private};
-use opos_d3d_dxgi::{Adapter, Com, Settings};
+use opos_d3d_dxgi::{Adapter, Com, IDrawsSource, Settings};
 use opos_gputypes::Error;
 use opos_winabi::gpu as abi;
 
@@ -28,6 +28,7 @@ pub struct Device {
     face: Face<ID3D11Device5::Table>,
     dxgi: Face<IDXGIDevice4::Table>,
     multithread: Face<ID3D11Multithread::Table>,
+    source: Face<IDrawsSource::Table>,
     pub gpu: Arc<Gpu>,
     /// D3D_FEATURE_LEVEL.
     pub level: u32,
@@ -51,6 +52,7 @@ pub struct Device {
 static TABLE: ID3D11Device5::Table = ID3D11Device5::Of::<Device>::TABLE;
 static DXGI: IDXGIDevice4::Table = IDXGIDevice4::Of::<Device>::TABLE;
 static MULTITHREAD: ID3D11Multithread::Table = ID3D11Multithread::Of::<Device>::TABLE;
+static SOURCE: IDrawsSource::Table = IDrawsSource::Of::<Device>::TABLE;
 
 impl Device {
     /// `gpu`: the adapter's.
@@ -61,6 +63,7 @@ impl Device {
             face: Face::new(&TABLE, at),
             dxgi: Face::new(&DXGI, at),
             multithread: Face::new(&MULTITHREAD, at),
+            source: Face::new(&SOURCE, at),
             gpu,
             level,
             flags,
@@ -128,6 +131,7 @@ impl Object for Device {
             .answers(iid, ID3D11Device5::IIDS)
             .or_else(|| self.dxgi.answers(iid, IDXGIDevice4::IIDS))
             .or_else(|| self.multithread.answers(iid, ID3D11Multithread::IIDS))
+            .or_else(|| self.source.answers(iid, IDrawsSource::IIDS))
     }
     /// No child is held by the program any more: what the context has bound
     /// goes, and with it the holds on this device.

@@ -5,6 +5,7 @@
 //! rasterization, ordered views, and sharing with other processes.
 
 use super::Device;
+use crate::functions::{BEST, KNOWN};
 use opos_com::{E_FAIL, E_INVALIDARG, S_OK};
 use opos_d3d_abi::common::*;
 use opos_d3d_abi::d3d11::*;
@@ -68,6 +69,20 @@ const LOW: &[(u32, [u32; 3])] = &[
 ];
 
 impl Device {
+    /// The level of a context state that a program asks for: the first there
+    /// is, whatever the device's own is. Direct3D 10's end at 10_1.
+    pub(super) fn state_level(&self, flags: u32, levels: &[u32], ten: bool) -> Result<u32, i32> {
+        // Every other flag that is taken does nothing.
+        const TAKEN: u32 = 0xC000_0003;
+        const ALONE: u32 = D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED;
+        let best = if ten { D3D_FEATURE_LEVEL_10_1 } else { BEST };
+        if flags & !TAKEN != 0 || (flags & ALONE != 0) != (self.flags & D3D11_CREATE_DEVICE_SINGLETHREADED != 0) {
+            return Err(E_INVALIDARG);
+        }
+        // What stands behind the one that is taken is not looked at.
+        levels.iter().copied().find(|level| !KNOWN.contains(level) || *level <= best).filter(|level| KNOWN.contains(level)).ok_or(E_INVALIDARG)
+    }
+
     pub(crate) fn limits(&self) -> Limits {
         match self.level {
             D3D_FEATURE_LEVEL_11_0.. => Limits { line: 16384, side: 16384, volume: 2048, cube: 16384, layers: 2048 },

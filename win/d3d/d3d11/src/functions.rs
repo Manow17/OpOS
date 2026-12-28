@@ -11,7 +11,10 @@ use opos_d3d_abi::dxgi::*;
 use opos_d3d_dxgi::{Adapter, Com, adapter, default_adapter};
 
 /// The highest level there is on our adapters.
-const BEST: u32 = D3D_FEATURE_LEVEL_11_1;
+pub(crate) const BEST: u32 = D3D_FEATURE_LEVEL_11_1;
+
+/// The levels that programs may name.
+pub(crate) const KNOWN: [u32; 10] = [D3D_FEATURE_LEVEL_9_1, D3D_FEATURE_LEVEL_9_2, D3D_FEATURE_LEVEL_9_3, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2];
 
 /// Flags from here on are for the runtime, which does not say them again.
 const PRIVATE: u32 = 0x0800_0000;
@@ -61,7 +64,6 @@ impl Asked {
     /// # Safety
     /// As `make`.
     unsafe fn level(&self) -> Result<u32, i32> {
-        const KNOWN: [u32; 10] = [D3D_FEATURE_LEVEL_9_1, D3D_FEATURE_LEVEL_9_2, D3D_FEATURE_LEVEL_9_3, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2];
         if self.sdk != D3D11_SDK_VERSION || self.levels.is_null() && self.count != 0 {
             return Err(E_INVALIDARG);
         }
