@@ -6,7 +6,11 @@
 //! change has a new `serial`, by which views and contexts notice.
 
 mod buffer;
+mod check;
+mod contents;
 mod linear;
+#[cfg(test)]
+mod tests;
 mod texture;
 
 pub use buffer::Buffer;
@@ -103,9 +107,14 @@ impl Priority {
     }
 }
 
-/// `D3D11_BIND_FLAG`s as DXGI has them.
-fn usage(bind: u32) -> u32 {
-    let mut out = 0;
+/// What it is for, as DXGI has it: how the processor sees it, and
+/// `D3D11_BIND_FLAG`s.
+fn usage(usage: D3D11_USAGE, bind: u32) -> u32 {
+    let mut out = match usage {
+        D3D11_USAGE_DYNAMIC => DXGI_CPU_ACCESS_DYNAMIC,
+        D3D11_USAGE_STAGING => DXGI_CPU_ACCESS_SCRATCH,
+        _ => DXGI_CPU_ACCESS_NONE,
+    };
     for (bit, dxgi) in [(D3D11_BIND_SHADER_RESOURCE, DXGI_USAGE_SHADER_INPUT), (D3D11_BIND_RENDER_TARGET, DXGI_USAGE_RENDER_TARGET_OUTPUT), (D3D11_BIND_UNORDERED_ACCESS, DXGI_USAGE_UNORDERED_ACCESS)] {
         if bind & bit != 0 {
             out |= dxgi;

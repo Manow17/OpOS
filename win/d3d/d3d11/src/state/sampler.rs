@@ -4,6 +4,7 @@ use super::{State, compare, state};
 use crate::child::{Child, put};
 use crate::device::Device;
 use opos_com::E_INVALIDARG;
+use opos_d3d_abi::common::*;
 use opos_d3d_abi::d3d11::*;
 use opos_d3d_abi::{Face, Held};
 use opos_gputypes::{Error, Filter, SAMPLER_BYTES, SamplerDesc, Wrap};
@@ -18,6 +19,11 @@ pub struct SamplerState {
 
 state! { SamplerState { face: ID3D11SamplerState }, sampler, [u32; 13] }
 
+fn usual() -> D3D11_SAMPLER_DESC {
+    let clamp = D3D11_TEXTURE_ADDRESS_CLAMP;
+    D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR, AddressU: clamp, AddressV: clamp, AddressW: clamp, ComparisonFunc: D3D11_COMPARISON_NEVER, MinLOD: f32::MIN, MaxLOD: f32::MAX, ..Default::default() }
+}
+
 fn key(d: &D3D11_SAMPLER_DESC) -> [u32; 13] {
     let border = d.BorderColor.map(f32::to_bits);
     [d.Filter, d.AddressU, d.AddressV, d.AddressW, d.MipLODBias.to_bits(), d.MaxAnisotropy, d.ComparisonFunc, border[0], border[1], border[2], border[3], d.MinLOD.to_bits(), d.MaxLOD.to_bits()]
@@ -29,18 +35,40 @@ fn wrap(mode: u32) -> Result<Wrap, i32> {
 }
 
 /// The filter's bits: 0 mip, 2 mag, 4 min are linear, 6 all three anisotropic,
-/// 7 and 8 what is made of the texels (average, comparison, least, most).
+/// 7 a comparison. (Least and most, bit 8, are not to be had: CheckFeatureSupport
+/// says so.)
 const ANISOTROPIC: u32 = 0x40;
-const REDUCTION: u32 = 0x180;
 const COMPARISON: u32 = 0x80;
+
+/// Whether a number has nothing behind its point. Large ones have no room for it.
+fn whole(number: f32) -> bool {
+    const LARGE: f32 = (1 << 23) as f32;
+    number.abs() >= LARGE || number as i32 as f32 == number
+}
+
+/// What the levels below 10_0 have no words for.
+fn lower(level: u32, d: &D3D11_SAMPLER_DESC) -> bool {
+    let modes = [d.AddressU, d.AddressV, d.AddressW];
+    let border = modes.contains(&D3D11_TEXTURE_ADDRESS_BORDER);
+    level >= D3D_FEATURE_LEVEL_10_0
+        || (d.Filter & COMPARISON == 0 || d.ComparisonFunc == D3D11_COMPARISON_LESS_EQUAL)
+            && d.MaxLOD == f32::MAX
+            && whole(d.MinLOD)
+            && (!border || level >= D3D_FEATURE_LEVEL_9_3 && d.BorderColor.iter().all(|c| (0.0..=1.0).contains(c)))
+            && (level >= D3D_FEATURE_LEVEL_9_2 || !modes.contains(&D3D11_TEXTURE_ADDRESS_MIRROR_ONCE) && (d.Filter & ANISOTROPIC == 0 || d.MaxAnisotropy <= 2))
+}
 
 impl SamplerState {
     pub fn get(device: &Device, desc: &D3D11_SAMPLER_DESC) -> Result<Held<SamplerState>, i32> {
         let mut normal = *desc;
         let filter = desc.Filter;
         let anisotropic = filter & ANISOTROPIC != 0;
-        let compares = filter & REDUCTION == COMPARISON;
-        if filter & !(REDUCTION | 0x55) != 0 || anisotropic && filter & 0x15 != 0x15 {
+        let compares = filter & COMPARISON != 0;
+        let bias = -16.0..=15.99;
+        if filter & !(COMPARISON | 0x55) != 0 || anisotropic && filter & 0x15 != 0x15 || desc.MaxAnisotropy > D3D11_MAX_MAXANISOTROPY || !bias.contains(&desc.MipLODBias) || desc.MinLOD.is_nan() || desc.MaxLOD.is_nan() {
+            return Err(E_INVALIDARG);
+        }
+        if !lower(device.level, desc) {
             return Err(E_INVALIDARG);
         }
         let modes = [desc.AddressU, desc.AddressV, desc.AddressW];

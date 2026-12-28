@@ -10,13 +10,14 @@ use opos_d3d_abi::common::D3D_FEATURE_LEVEL_11_1;
 use opos_d3d_abi::d3d11::*;
 use opos_d3d_abi::{Held, IID_IUNKNOWN};
 use opos_d3d_common::Gpu;
+use opos_d3d_dxgi::default_adapter;
 use std::vec::Vec;
 
 /// The host's software adapter.
 const SOFTWARE: u32 = 1;
 
 pub fn device() -> Held<Device> {
-    Device::new(Gpu::over(opos_gpu::Device::open(SOFTWARE).unwrap()).unwrap(), D3D_FEATURE_LEVEL_11_1, 0)
+    Device::new(default_adapter(true).unwrap(), Gpu::over(opos_gpu::Device::open(SOFTWARE).unwrap()).unwrap(), D3D_FEATURE_LEVEL_11_1, 0)
 }
 
 pub fn buffer(device: &Device, size: u32) -> Held<Buffer> {
@@ -73,14 +74,15 @@ fn equal_states_are_one() {
     });
 }
 
-/// 4096 different ones; an equal one still comes, and one that goes makes room.
+/// 4095 different ones beside the usual one; an equal one still comes, and one
+/// that goes makes room.
 #[test]
 fn states_have_a_limit() {
     let device = device();
     let make = |i: usize| SamplerState::get(&device, &sampler(i as f32 / 512.0));
-    let mut all: Vec<_> = (0..4096).map(|i| make(i).unwrap()).collect();
-    assert_eq!(make(4096).err(), Some(D3D11_ERROR_TOO_MANY_UNIQUE_STATE_OBJECTS));
+    let mut all: Vec<_> = (0..4095).map(|i| make(i).unwrap()).collect();
+    assert_eq!(make(4095).err(), Some(D3D11_ERROR_TOO_MANY_UNIQUE_STATE_OBJECTS));
     assert!(core::ptr::eq(&*make(7).unwrap(), &*all[7]));
     all.pop();
-    assert!(make(4096).is_ok());
+    assert!(make(4095).is_ok());
 }

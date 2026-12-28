@@ -1,16 +1,16 @@
 //! Textures of one, two and three dimensions.
 
-use super::{Linear, Priority, dxgi_resource};
+use super::{Linear, Priority, check, contents, dxgi_resource};
 use crate::child::{Child, Class, child, counted, put, same};
 use crate::device::Device;
 use crate::memory::{Picture, Place};
 use core::ffi::c_void;
-use opos_com::Guid;
+use opos_com::{E_INVALIDARG, Guid, S_FALSE};
 use opos_d3d_abi::d3d11::*;
 use opos_d3d_abi::dxgi::*;
 use opos_d3d_abi::{Face, Held, Object, S_OK};
-use opos_d3d_common::{Lock, Shape};
-use opos_gputypes::Dimension;
+use opos_d3d_common::{Lock, Shape, format, stored};
+use opos_gputypes::{Dimension, TextureDesc, usage};
 
 /// What the three kinds of description say, in one.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -41,6 +41,22 @@ impl Desc {
 
     pub fn subresources(&self) -> u32 {
         self.mips * self.layers
+    }
+
+    /// The same for the layer, of a checked one.
+    fn picture(&self) -> TextureDesc {
+        const USES: [(u32, u32); 4] = [(D3D11_BIND_SHADER_RESOURCE, usage::SAMPLED), (D3D11_BIND_RENDER_TARGET, usage::TARGET), (D3D11_BIND_DEPTH_STENCIL, usage::DEPTH), (D3D11_BIND_UNORDERED_ACCESS, usage::STORAGE)];
+        let own = format(self.format);
+        let depth = self.bind & D3D11_BIND_DEPTH_STENCIL != 0 || own.is_some() && stored(self.format, true) == own;
+        let format = stored(self.format, depth).expect("the checks know the format, and that it can be depth");
+        let uses = USES.iter().filter(|(bind, _)| self.bind & bind != 0).fold(0, |all, (_, one)| all | one);
+        // What only copies see must still be something.
+        let usage = match uses {
+            0 if depth => usage::DEPTH,
+            0 => usage::SAMPLED,
+            _ => uses,
+        };
+        TextureDesc { dimension: self.dimension, format, width: self.width, height: self.height, depth: self.depth, layers: self.layers, mips: self.mips, samples: self.samples, usage }
     }
 }
 
@@ -94,6 +110,40 @@ impl Texture {
         })
     }
 
+    /// Checks the description and makes what it says. `only`: the program wants
+    /// to know, but no texture.
+    ///
+    /// # Safety
+    /// `data` is null or has all subresources, each as large as it must be.
+    pub unsafe fn create(device: &Device, desc: Desc, data: *const D3D11_SUBRESOURCE_DATA, only: bool) -> Result<Held<Texture>, i32> {
+        let (desc, shape) = check::texture(device, desc, !data.is_null()).ok_or(E_INVALIDARG)?;
+        // SAFETY: the caller's word.
+        let data = unsafe { contents::given(data, desc.subresources()) }?;
+        if !data.as_ref().is_none_or(|data| contents::apart(&desc, &shape, data)) {
+            return Err(E_INVALIDARG);
+        }
+        if only {
+            return Err(S_FALSE);
+        }
+        let failed = |e| device.error(e);
+        if desc.usage == D3D11_USAGE_STAGING {
+            let linear = Linear::new(&desc, &shape);
+            let place = device.memory.buffer(linear.size, true).map_err(failed)?;
+            if let Some(data) = data {
+                // SAFETY: the caller's word.
+                unsafe { contents::lay(&place, &desc, &linear, &data) };
+            }
+            return Ok(Texture::new(device, &desc, shape, Some(linear), None, Some(place)));
+        }
+        let picture = device.memory.texture(&desc.picture()).map_err(failed)?;
+        if let Some(data) = data {
+            // SAFETY: the caller's word.
+            let upload = unsafe { contents::upload(&device.memory, &desc, &shape, &picture, &data) }.map_err(failed)?;
+            device.uploads.lock().push(upload);
+        }
+        Ok(Texture::new(device, &desc, shape, None, Some(picture), None))
+    }
+
     pub fn now(&self) -> Now {
         self.now.lock().clone()
     }
@@ -120,7 +170,7 @@ impl Texture {
     }
 
     fn usage(&self) -> u32 {
-        super::usage(self.desc.bind)
+        super::usage(self.desc.usage, self.desc.bind)
     }
 }
 
@@ -131,7 +181,7 @@ impl Object for Texture {
             Dimension::D3 => self.three.answers(iid, ID3D11Texture3D1::IIDS),
             _ => self.two.answers(iid, ID3D11Texture2D1::IIDS),
         };
-        let surface = self.desc.dimension == Dimension::D2 && self.desc.subresources() == 1;
+        let surface = self.desc.dimension != Dimension::D3 && self.desc.subresources() == 1;
         own.or_else(|| self.dxgi.answers(iid, IDXGIResource1::IIDS)).or_else(|| surface.then(|| self.surface.answers(iid, IDXGISurface2::IIDS))?)
     }
     counted!();
@@ -151,6 +201,25 @@ impl ID3D11Texture1D::Methods for Texture {
         // SAFETY: the program's pointer.
         unsafe { put(desc, D3D11_TEXTURE1D_DESC { Width: d.width, MipLevels: d.mips, ArraySize: d.layers, Format: d.format, Usage: d.usage, BindFlags: d.bind, CPUAccessFlags: d.cpu, MiscFlags: d.misc }) };
     }
+}
+
+/// The programs' descriptions in our words. `mips` may still be 0: all of them.
+macro_rules! from {
+    ($( $ty:ident($d:ident) = $dimension:ident { $( $field:ident: $value:expr ),* } )*) => { $(
+        impl From<$ty> for Desc {
+            fn from($d: $ty) -> Desc {
+                let plain = Desc { dimension: Dimension::$dimension, width: $d.Width, height: 1, depth: 1, layers: 1, mips: $d.MipLevels, format: $d.Format, samples: 1, quality: 0, usage: $d.Usage, bind: $d.BindFlags, cpu: $d.CPUAccessFlags, misc: $d.MiscFlags, layout: D3D11_TEXTURE_LAYOUT_UNDEFINED };
+                Desc { $( $field: $value, )* ..plain }
+            }
+        }
+    )* };
+}
+from! {
+    D3D11_TEXTURE1D_DESC(d) = D1 { layers: d.ArraySize }
+    D3D11_TEXTURE2D_DESC(d) = D2 { height: d.Height, layers: d.ArraySize, samples: d.SampleDesc.Count, quality: d.SampleDesc.Quality }
+    D3D11_TEXTURE2D_DESC1(d) = D2 { height: d.Height, layers: d.ArraySize, samples: d.SampleDesc.Count, quality: d.SampleDesc.Quality, layout: d.TextureLayout }
+    D3D11_TEXTURE3D_DESC(d) = D3 { height: d.Height, depth: d.Depth }
+    D3D11_TEXTURE3D_DESC1(d) = D3 { height: d.Height, depth: d.Depth, layout: d.TextureLayout }
 }
 
 impl From<&Desc> for D3D11_TEXTURE2D_DESC1 {

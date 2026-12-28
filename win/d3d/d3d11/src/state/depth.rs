@@ -5,7 +5,7 @@ use crate::child::{Child, put};
 use crate::device::Device;
 use opos_com::E_INVALIDARG;
 use opos_d3d_abi::d3d11::*;
-use opos_d3d_abi::{Face, Held};
+use opos_d3d_abi::{BOOL, Face, Held};
 use opos_gputypes::{Depth, StencilFace, StencilOp};
 
 pub struct DepthState {
@@ -17,6 +17,12 @@ pub struct DepthState {
 }
 
 state! { DepthState { face: ID3D11DepthStencilState }, depth, [u32; 14] }
+
+const KEEP: D3D11_DEPTH_STENCILOP_DESC = D3D11_DEPTH_STENCILOP_DESC { StencilFailOp: D3D11_STENCIL_OP_KEEP, StencilDepthFailOp: D3D11_STENCIL_OP_KEEP, StencilPassOp: D3D11_STENCIL_OP_KEEP, StencilFunc: D3D11_COMPARISON_ALWAYS };
+
+fn usual() -> D3D11_DEPTH_STENCIL_DESC {
+    D3D11_DEPTH_STENCIL_DESC { DepthEnable: BOOL::TRUE, DepthWriteMask: D3D11_DEPTH_WRITE_MASK_ALL, DepthFunc: D3D11_COMPARISON_LESS, StencilReadMask: D3D11_DEFAULT_STENCIL_READ_MASK as u8, StencilWriteMask: D3D11_DEFAULT_STENCIL_WRITE_MASK as u8, FrontFace: KEEP, BackFace: KEEP, ..Default::default() }
+}
 
 fn key(d: &D3D11_DEPTH_STENCIL_DESC) -> [u32; 14] {
     let (f, b) = (&d.FrontFace, &d.BackFace);
@@ -39,18 +45,19 @@ fn side(d: &D3D11_DEPTH_STENCILOP_DESC) -> Result<StencilFace, i32> {
 
 impl DepthState {
     pub fn get(device: &Device, desc: &D3D11_DEPTH_STENCIL_DESC) -> Result<Held<DepthState>, i32> {
-        const KEEP: D3D11_DEPTH_STENCILOP_DESC = D3D11_DEPTH_STENCILOP_DESC { StencilFailOp: D3D11_STENCIL_OP_KEEP, StencilDepthFailOp: D3D11_STENCIL_OP_KEEP, StencilPassOp: D3D11_STENCIL_OP_KEEP, StencilFunc: D3D11_COMPARISON_ALWAYS };
         let (tests, stencil) = (desc.DepthEnable.is(), desc.StencilEnable.is());
+        // Even where it is not used.
+        if desc.DepthWriteMask > D3D11_DEPTH_WRITE_MASK_ALL {
+            return Err(E_INVALIDARG);
+        }
         let mut normal = D3D11_DEPTH_STENCIL_DESC { DepthEnable: tests.into(), StencilEnable: stencil.into(), ..*desc };
         if !tests {
             (normal.DepthWriteMask, normal.DepthFunc) = (D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_LESS);
         }
         if !stencil {
-            (normal.StencilReadMask, normal.StencilWriteMask) = (D3D11_DEFAULT_STENCIL_READ_MASK as u8, D3D11_DEFAULT_STENCIL_WRITE_MASK as u8);
+            let usual = usual();
+            (normal.StencilReadMask, normal.StencilWriteMask) = (usual.StencilReadMask, usual.StencilWriteMask);
             (normal.FrontFace, normal.BackFace) = (KEEP, KEEP);
-        }
-        if normal.DepthWriteMask > D3D11_DEPTH_WRITE_MASK_ALL {
-            return Err(E_INVALIDARG);
         }
         let function = compare(normal.DepthFunc)?;
         let depth = Depth {

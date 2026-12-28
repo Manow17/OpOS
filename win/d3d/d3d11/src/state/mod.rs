@@ -1,9 +1,9 @@
 //! State objects. Equal descriptions are one object for a device, after
 //! fields without effect were put to their defaults: each class says how.
 
-mod blend;
+pub(crate) mod blend;
 mod depth;
-mod raster;
+pub(crate) mod raster;
 mod sampler;
 
 pub use blend::BlendState;
@@ -36,6 +36,8 @@ pub struct States {
 pub(crate) trait State: Object {
     type Key: Ord + Copy;
     fn key(&self) -> Self::Key;
+    /// Of the state that is there when none is set.
+    fn usual() -> Self::Key;
     fn cache(states: &States) -> &Cache<Self>;
 }
 
@@ -59,8 +61,10 @@ impl<T: State> Cache<T> {
         if let Some(there) = all.get(key).and_then(Weak::hold) {
             return Ok(there);
         }
-        // An object on its way out has its place taken over; it sees that.
-        if all.len() >= MOST && !all.contains_key(key) {
+        // An object on its way out has its place taken over; it sees that. The
+        // usual one has its place, whether it is there or not.
+        let others = all.len() - usize::from(all.contains_key(&T::usual()));
+        if others >= MOST - 1 && *key != T::usual() && !all.contains_key(key) {
             return Err(D3D11_ERROR_TOO_MANY_UNIQUE_STATE_OBJECTS);
         }
         let made = make();
@@ -113,6 +117,9 @@ macro_rules! state {
             type Key = $key;
             fn key(&self) -> $key {
                 key(&self.desc)
+            }
+            fn usual() -> $key {
+                key(&usual())
             }
             fn cache(states: &super::States) -> &super::Cache<$class> {
                 &states.$kept

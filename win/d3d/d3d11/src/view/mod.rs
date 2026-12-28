@@ -5,9 +5,12 @@
 //! when it is asked.
 
 mod access;
+pub(crate) mod check;
 mod depth;
 mod render;
 mod shader;
+#[cfg(test)]
+mod tests;
 
 pub use access::AccessView;
 pub use depth::DepthView;

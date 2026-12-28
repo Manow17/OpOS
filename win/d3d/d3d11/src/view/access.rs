@@ -1,6 +1,6 @@
 //! Unordered access views, and their hidden counters.
 
-use super::{Look, Packed, view};
+use super::{Look, Packed, check, view};
 use crate::child::{Child, child, put};
 use crate::device::Device;
 use crate::memory::Place;
@@ -25,6 +25,16 @@ pub struct AccessView {
 static TABLE: ID3D11UnorderedAccessView1::Table = ID3D11UnorderedAccessView1::Of::<AccessView>::TABLE;
 
 impl AccessView {
+    /// Checks the description; without one, it is all of the resource.
+    pub fn create(device: &Device, resource: &Resource, desc: Option<D3D11_UNORDERED_ACCESS_VIEW_DESC1>) -> Result<Held<AccessView>, i32> {
+        let (desc, look) = check::view(resource, desc)?;
+        const COUNTS: u32 = D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER;
+        // SAFETY: a view of a buffer has a buffer's words.
+        let counts = matches!(look, Look::Buffer { .. }) && unsafe { desc.u.Buffer.Flags } & COUNTS != 0;
+        let counter = counts.then(|| device.memory.buffer(4, true)).transpose().map_err(|e| device.error(e))?;
+        Ok(AccessView::new(device, resource.clone(), &desc, look, counter))
+    }
+
     /// Of a description that was checked.
     pub fn new(device: &Device, resource: Resource, desc: &D3D11_UNORDERED_ACCESS_VIEW_DESC1, look: Look, counter: Option<Place>) -> Held<AccessView> {
         Held::new(|at| AccessView { child: Child::new(device), face: Face::new(&TABLE, at), resource, desc: *desc, look, counter, packed: Packed::default() })
@@ -42,8 +52,8 @@ view! { AccessView }
 
 impl ID3D11UnorderedAccessView::Methods for AccessView {
     unsafe fn GetDesc(&self, desc: *mut D3D11_UNORDERED_ACCESS_VIEW_DESC) {
-        // SAFETY: the program's pointer. The newer description only has more at its end.
-        unsafe { put(desc, core::ptr::from_ref(&self.desc).cast::<D3D11_UNORDERED_ACCESS_VIEW_DESC>().read()) };
+        // SAFETY: the program's pointer.
+        unsafe { put(desc, check::older(&self.desc)) };
     }
 }
 

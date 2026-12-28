@@ -18,6 +18,7 @@ opos-winabi = { path = "../../abi" }
 opos-com = { path = "../../com" }
 opos-gputypes = { path = "../../../gpu/types" }
 opos-gpu = { path = "../../../gpu/layer" }
+opos-dxcontainer = { path = "../../../gpu/d3d/container" }
 opos-d3d-abi = { path = "../abi" }
 opos-d3d-common = { path = "../common" }
 opos-d3d-dxgi = { path = "../dxgi" }

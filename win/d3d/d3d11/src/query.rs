@@ -4,7 +4,8 @@ use crate::child::{Child, Class, child, counted, put, same};
 use crate::context::Progress;
 use crate::device::Device;
 use core::ffi::c_void;
-use opos_com::Guid;
+use opos_com::{E_INVALIDARG, Guid};
+use opos_d3d_abi::common::*;
 use opos_d3d_abi::d3d11::*;
 use opos_d3d_abi::{Face, Held, Object};
 use opos_d3d_common::Lock;
@@ -21,7 +22,29 @@ pub struct Query {
 static QUERY: ID3D11Query1::Table = ID3D11Query1::Of::<Query>::TABLE;
 static PREDICATE: ID3D11Predicate::Table = ID3D11Predicate::Of::<Query>::TABLE;
 
+/// The older description in the newer one's words: on every kind of context.
+pub(crate) fn newer(desc: D3D11_QUERY_DESC) -> D3D11_QUERY_DESC1 {
+    D3D11_QUERY_DESC1 { Query: desc.Query, MiscFlags: desc.MiscFlags, ContextType: D3D11_CONTEXT_TYPE_ALL }
+}
+
 impl Query {
+    /// Checks the description. `only`: it must be one that draws can hang on.
+    pub fn create(device: &Device, desc: &D3D11_QUERY_DESC1, only: bool) -> Result<Held<Query>, i32> {
+        let D3D11_QUERY_DESC1 { Query: kind, MiscFlags: flags, ContextType: context } = *desc;
+        let hint = matches!(kind, D3D11_QUERY_OCCLUSION_PREDICATE) && context <= D3D11_CONTEXT_TYPE_3D;
+        // Those without a 3D part count no more than time and samples.
+        let there = size(kind).is_some() && (context <= D3D11_CONTEXT_TYPE_3D || context <= D3D11_CONTEXT_TYPE_VIDEO && kind <= D3D11_QUERY_TIMESTAMP_DISJOINT);
+        let hangs = matches!(kind, D3D11_QUERY_OCCLUSION_PREDICATE | D3D11_QUERY_SO_OVERFLOW_PREDICATE);
+        let least = match kind {
+            D3D11_QUERY_EVENT | D3D11_QUERY_TIMESTAMP | D3D11_QUERY_TIMESTAMP_DISJOINT => D3D_FEATURE_LEVEL_9_1,
+            D3D11_QUERY_OCCLUSION => D3D_FEATURE_LEVEL_9_2,
+            ..=D3D11_QUERY_SO_OVERFLOW_PREDICATE => D3D_FEATURE_LEVEL_10_0,
+            _ => D3D_FEATURE_LEVEL_11_0,
+        };
+        let good = device.level >= least && there && (flags == 0 || flags == D3D11_QUERY_MISC_PREDICATEHINT && hint) && (hangs || !only);
+        if good { Ok(Query::new(device, desc)) } else { Err(E_INVALIDARG) }
+    }
+
     /// Of a description that was checked.
     pub fn new(device: &Device, desc: &D3D11_QUERY_DESC1) -> Held<Query> {
         Held::new(|at| Query { child: Child::new(device), query: Face::new(&QUERY, at), predicate: Face::new(&PREDICATE, at), desc: *desc, progress: Lock::default() })
@@ -55,8 +78,11 @@ pub(crate) const fn size(kind: D3D11_QUERY) -> Option<u32> {
 
 impl Object for Query {
     fn query(&self, iid: &Guid) -> Option<*mut c_void> {
-        let predicate = || self.is_predicate().then(|| self.predicate.answers(iid, &ID3D11Predicate::IIDS[..1]))?;
-        self.query.answers(iid, ID3D11Query1::IIDS).or_else(predicate)
+        // A predicate's older interfaces are at one place: programs cast.
+        if self.is_predicate() {
+            return self.predicate.answers(iid, ID3D11Predicate::IIDS).or_else(|| self.query.answers(iid, &ID3D11Query1::IIDS[..1]));
+        }
+        self.query.answers(iid, ID3D11Query1::IIDS)
     }
     counted!();
 }

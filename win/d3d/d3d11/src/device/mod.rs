@@ -2,6 +2,7 @@
 //! programs call; what they ask for is checked and made in the children's own
 //! modules.
 
+mod caps;
 mod methods;
 
 use crate::context::Context;
@@ -12,12 +13,13 @@ use crate::state::States;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI32, AtomicU32};
+use core::sync::atomic::AtomicU32;
 use opos_com::{E_INVALIDARG, E_OUTOFMEMORY, Guid};
 use opos_d3d_abi::d3d11::*;
 use opos_d3d_abi::dxgi::*;
 use opos_d3d_abi::{Counts, Face, Held, Object, S_OK};
 use opos_d3d_common::{Gpu, Lock, Private};
+use opos_d3d_dxgi::{Adapter, Com, Settings};
 use opos_gputypes::Error;
 use opos_winabi::gpu as abi;
 
@@ -41,9 +43,9 @@ pub struct Device {
     context: Lock<Option<Held<Context>>>,
     pub guard: Guard,
     raise: AtomicU32,
-    /// Frames on their way: IDXGIDevice1.
-    pub latency: AtomicU32,
-    priority: AtomicI32,
+    adapter: Held<Adapter>,
+    /// IDXGIDevice1's, which its swap chains read.
+    pub settings: Arc<Settings>,
 }
 
 static TABLE: ID3D11Device5::Table = ID3D11Device5::Of::<Device>::TABLE;
@@ -51,8 +53,8 @@ static DXGI: IDXGIDevice4::Table = IDXGIDevice4::Of::<Device>::TABLE;
 static MULTITHREAD: ID3D11Multithread::Table = ID3D11Multithread::Of::<Device>::TABLE;
 
 impl Device {
-    pub fn new(gpu: Arc<Gpu>, level: u32, flags: u32) -> Held<Device> {
-        const LATENCY: u32 = 3;
+    /// `gpu`: the adapter's.
+    pub fn new(adapter: Held<Adapter>, gpu: Arc<Gpu>, level: u32, flags: u32) -> Held<Device> {
         let memory = Memory::new(&gpu.pool);
         let device = Held::new(|at| Device {
             counts: Counts::new(),
@@ -69,8 +71,8 @@ impl Device {
             context: Lock::default(),
             guard: Guard::new(false),
             raise: AtomicU32::new(0),
-            latency: AtomicU32::new(LATENCY),
-            priority: AtomicI32::new(0),
+            adapter,
+            settings: Arc::default(),
         });
         *device.context.lock() = Some(Context::new(&device, false));
         device
@@ -79,6 +81,18 @@ impl Device {
     /// The immediate context. None once the program has let go of the device.
     pub fn context(&self) -> Option<Held<Context>> {
         self.context.lock().clone()
+    }
+
+    /// The factory its adapter comes from.
+    pub(crate) fn factory(&self) -> Result<Com, i32> {
+        let mut out = core::ptr::null_mut();
+        // SAFETY: the counts that the objects give, and an interface by its number.
+        unsafe {
+            let adapter = Com::owned(self.adapter.give(&IDXGIAdapter::IIDS[0]).unwrap_or_default()).ok_or(E_INVALIDARG)?;
+            let table = &**adapter.pointer().cast::<*const IDXGIObject::Table>();
+            let code = (table.GetParent)(adapter.pointer(), &IDXGIFactory::IIDS[0], &mut out);
+            Com::owned(out).ok_or(code)
+        }
     }
 
     /// S_OK, or why the device is lost.
