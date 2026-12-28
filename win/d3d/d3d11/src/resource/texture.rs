@@ -45,17 +45,12 @@ impl Desc {
 
     /// The same for the layer, of a checked one.
     fn picture(&self) -> TextureDesc {
-        const USES: [(u32, u32); 4] = [(D3D11_BIND_SHADER_RESOURCE, usage::SAMPLED), (D3D11_BIND_RENDER_TARGET, usage::TARGET), (D3D11_BIND_DEPTH_STENCIL, usage::DEPTH), (D3D11_BIND_UNORDERED_ACCESS, usage::STORAGE)];
+        const USES: [(u32, u32); 3] = [(D3D11_BIND_RENDER_TARGET, usage::TARGET), (D3D11_BIND_DEPTH_STENCIL, usage::DEPTH), (D3D11_BIND_UNORDERED_ACCESS, usage::STORAGE)];
         let own = format(self.format);
         let depth = self.bind & D3D11_BIND_DEPTH_STENCIL != 0 || own.is_some() && stored(self.format, true) == own;
         let format = stored(self.format, depth).expect("the checks know the format, and that it can be depth");
-        let uses = USES.iter().filter(|(bind, _)| self.bind & bind != 0).fold(0, |all, (_, one)| all | one);
-        // What only copies see must still be something.
-        let usage = match uses {
-            0 if depth => usage::DEPTH,
-            0 => usage::SAMPLED,
-            _ => uses,
-        };
+        // The runtime's own blits sample every texture, whatever the program does.
+        let usage = USES.iter().filter(|(bind, _)| self.bind & bind != 0).fold(usage::SAMPLED, |all, (_, one)| all | one);
         TextureDesc { dimension: self.dimension, format, width: self.width, height: self.height, depth: self.depth, layers: self.layers, mips: self.mips, samples: self.samples, usage }
     }
 }
