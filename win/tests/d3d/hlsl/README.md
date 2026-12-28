@@ -1,7 +1,7 @@
 # What Windows's shader compiler does with our HLSL
 
 `opos-hlsl` (`win/d3d/hlsl`) is compared with recordings, so its tests need no Windows. This
-folder has the sources, all our own, and the tools that record.
+folder has the sources, all our own, and what packs the recordings.
 
 | | |
 |---|---|
@@ -9,7 +9,7 @@ folder has the sources, all our own, and the tools that record.
 | `programs/` | the shaders of our programs and scenes, each included from where it lives; those that can run on WARP as the judge binds things say `// stage`, the others `// profile` and why |
 | `layouts/` | odd constant buffers, structured buffers, bindings and signatures: what counts is the reflection |
 | `mistakes/` | one usual mistake a file: what counts is the message. `fxc says nothing to this` stands where Windows is silent |
-| `facts.cpp` | compiles files with `D3DCompile` and prints the reflection, or only the messages |
+| `win/d3d/hlsl/windows/facts.cpp` | compiles files with `D3DCompile` and prints the reflection, or only the messages |
 | `pack.py` | makes `win/d3d/hlsl/tests/data` of what was recorded |
 | `random.py` | random shaders for the judge |
 
@@ -19,7 +19,7 @@ With MinGW's g++ and Python, in this folder; nothing uses the graphics card.
 
     mkdir out
     g++ -O1 -Wall -static -o out/judge.exe ../../../../gpu/d3d/dxbc/windows/judge.cpp -ld3d11 -ld3dcompiler
-    g++ -O1 -Wall -static -o out/facts.exe facts.cpp -ld3dcompiler
+    g++ -O1 -Wall -static -o out/facts.exe ../../../d3d/hlsl/windows/facts.cpp -ld3dcompiler
     out/judge.exe -I ../../../../gpu/d3d/dxbc/windows out shaders/*.hlsl $(grep -l "^// stage" programs/*.hlsl)
     cd layouts;  ../out/facts.exe *.hlsl > ../out/facts.txt; cd ..
     cd programs; ../out/facts.exe -I ../../../../../gpu/d3d/dxbc/windows *.hlsl >> ../out/facts.txt; cd ..

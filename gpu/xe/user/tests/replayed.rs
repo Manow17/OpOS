@@ -151,8 +151,14 @@ const KEEPS: &str = "shader pixel scratch 1024 out 0 xyzw flat 0 {
 
 /// Sets a pipeline that draws strips, and the picture.
 fn strips(device: &Device, list: &mut List, target: &Texture, vertex: Shader, pixel: &str, elements: Vec<Element>) -> Result<(), Error> {
+    list.push(Command::Pipeline(strip(device, target, vertex, pixel, elements)?));
+    list.targets(&[target], None);
+    Ok(())
+}
+
+fn strip(device: &Device, target: &Texture, vertex: Shader, pixel: &str, elements: Vec<Element>) -> Result<Arc<dyn Pipeline>, Error> {
     let keep = StencilFace { fail: StencilOp::Keep, depth_fail: StencilOp::Keep, pass: StencilOp::Keep, test: Compare::Always };
-    list.push(Command::Pipeline(device.graphics(&GraphicsDesc {
+    device.graphics(&GraphicsDesc {
         vertex: Arc::new(vertex),
         middle: None,
         pixel: Some(Arc::new(opos_shader::read(pixel)?)),
@@ -166,9 +172,7 @@ fn strips(device: &Device, list: &mut List, target: &Texture, vertex: Shader, pi
         alpha_to_coverage: false,
         samples: 1,
         sample_mask: !0,
-    })?));
-    list.targets(&[target], None);
-    Ok(())
+    })
 }
 
 fn keeps(device: &Device, list: &mut List, target: &Texture) -> Result<Keep, Error> {
@@ -216,6 +220,45 @@ fn vertices_named_in_memory() {
     let software = Device::open(opos_gpu::adapters().pop().unwrap().id).unwrap();
     let case = Case { name: "vertices", size: [32, 32], format: Format::Rgba8Unorm, tolerance: Tolerance { channel: 1, pixels: 0, why: "" }, draw: told_vertices };
     assert_eq!(look(&software, &case), None);
+}
+
+/// A quarter of the picture for each draw of a strip's four corners: as the
+/// pipeline has them; as triangles, which are half of it; that from numbers
+/// in memory; and by the same pipeline set again.
+fn told_topologies(device: &Device, list: &mut List, target: &Texture) -> Result<Keep, Error> {
+    let pixel = "shader pixel out 0 xyzw flat 0 { v0 f32 = const 1.0 output 0 x v0 output 0 y v0 output 0 z v0 output 0 w v0 }";
+    let pipeline = strip(device, target, opos_scene_shaders::shader("v_screen").unwrap(), pixel, Vec::new())?;
+    let args = device.buffer(16)?;
+    // SAFETY: as long as the buffer, which is mapped and not used yet.
+    unsafe { args.memory.cpu.add(args.offset as usize).cast::<[u32; 4]>().write([4, 1, 0, 0]) };
+    let draw = Command::Draw { vertices: 4, instances: 1, first: 0, first_instance: 0 };
+    let told = Command::Indirect { layout: Arc::from([IndirectArg::Draw]), args: args.clone(), stride: 16, most: 1, counter: None };
+    list.push(Command::Pipeline(pipeline.clone()));
+    list.targets(&[target], None);
+    let half = target.desc.width as f32 / 2.0;
+    let commands = [vec![draw.clone()], vec![Command::Topology(Topology::Triangles), draw.clone()], vec![told], vec![Command::Pipeline(pipeline), draw]];
+    for (i, commands) in commands.into_iter().enumerate() {
+        list.push(Command::Viewports(vec![Viewport { x: half * (i % 2) as f32, y: half * (i / 2) as f32, width: half, height: half, near: 0.0, far: 1.0 }]));
+        commands.into_iter().for_each(|c| list.push(c));
+    }
+    Ok(vec![Box::new(args)])
+}
+
+#[test]
+fn topologies_as_a_command() {
+    const SIDE: u32 = 32;
+    let software = Device::open(opos_gpu::adapters().pop().unwrap().id).unwrap();
+    let case = Case { name: "topologies", size: [SIDE; 2], format: Format::Rgba8Unorm, tolerance: Tolerance { channel: 0, pixels: 0, why: "" }, draw: told_topologies };
+    assert_eq!(look(&software, &case), None);
+    // And it is what the commands say.
+    let picture = run(&software, &case).unwrap();
+    let drawn = |i: u32| {
+        let in_it = |p: &u32| p % SIDE / 16 == i % 2 && p / SIDE / 16 == i / 2;
+        (0..SIDE * SIDE).filter(in_it).filter(|p| picture[*p as usize * 4] == 255).count()
+    };
+    let [whole, half, told, again] = [0, 1, 2, 3].map(drawn);
+    assert_eq!((whole, again, told), (256, 256, half));
+    assert!((100..156).contains(&half), "{half} pixels");
 }
 
 /// The copy queue: through a texture in tiles and one in rows, a part of each,

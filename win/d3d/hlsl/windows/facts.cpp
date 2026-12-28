@@ -11,7 +11,7 @@
 //   // profile ps_4_0 ps_5_0     the profiles; or, as the judge has it: // stage ps, // models 4_0 5_0
 //   // entry other               else main
 //   // flags 8                   D3DCOMPILE_*, in hex; else 0
-// README.md says what the output means.
+// win/tests/d3d/hlsl/README.md says what the output means.
 #include <windows.h>
 #include <d3d12shader.h>
 #include <d3dcompiler.h>

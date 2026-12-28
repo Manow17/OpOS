@@ -4,9 +4,9 @@
 use crate::crew::rows;
 use core::ptr::{copy_nonoverlapping, write_bytes};
 use opos_gputypes::backend::Crew;
-use opos_gputypes::{Area, Attachment, Buffer, Dimension, Format, Part, Texture};
+use opos_gputypes::{Area, Attachment, Buffer, ClearValue, Dimension, Format, Part, ResolveHow, Texture};
 use opos_raster::Plane;
-use opos_texture::{blocks, bytes, load, store};
+use opos_texture::{Kind, blocks, bytes, load, store, store_bits};
 
 /// Texels in memory: one plane of a texture's mip, or an area in a buffer.
 /// Where the format has blocks, each counts as a texel here, and so does each
@@ -188,14 +188,31 @@ impl Texel {
     /// and held to 32 bits.
     pub fn color(format: Format, color: [f32; 4]) -> Texel {
         let value = color.map(|c| match opos_texture::kind(format) {
-            opos_texture::Kind::Float => c.to_bits(),
-            opos_texture::Kind::Uint => c as u32,
-            opos_texture::Kind::Sint => c as i32 as u32,
+            Kind::Float => c.to_bits(),
+            Kind::Uint => c as u32,
+            Kind::Sint => c as i32 as u32,
         });
         let mut texel = [0; 16];
         let count = bytes(format) as usize;
         store(format, value, &mut texel[..count]);
         Texel { bytes: texel, first: 0, count }
+    }
+
+    /// What a clear of a view that shaders write gives it.
+    pub fn stored(format: Format, value: ClearValue) -> Texel {
+        match value {
+            ClearValue::Float(color) => Texel::color(format, color),
+            ClearValue::Bits(bits) => {
+                let mut texel = [0; 16];
+                let count = bytes(format) as usize;
+                store_bits(format, bits, &mut texel[..count]);
+                Texel { bytes: texel, first: 0, count }
+            }
+        }
+    }
+
+    pub fn word(value: u32) -> Texel {
+        Texel::stored(Format::R32Uint, ClearValue::Bits([value; 4]))
     }
 
     /// Depth, stencil or both, in a format that has them.
@@ -266,21 +283,21 @@ pub unsafe fn clear(crew: &dyn Crew, p: &Plane, texel: &Texel, areas: &[[i32; 4]
     }
 }
 
-/// Bytes a piece of a long fill or copy has.
+/// Bytes a piece of a long fill or copy has: whole texels of every size.
 const PIECE: usize = 1 << 16;
 
-/// Repeats a word over whole words.
+/// Repeats a texel over ranges of bytes, each of whole ones.
 ///
 /// # Safety
 /// As for [`Copy::run`].
-pub unsafe fn fill(crew: &dyn Crew, to: Grid, size: usize, value: u32) {
-    let mut texel = Texel { bytes: [0; 16], first: 0, count: 4 };
-    texel.bytes[..4].copy_from_slice(&value.to_le_bytes());
-    rows(crew, size.div_ceil(PIECE), PIECE, &|i| {
-        let words = (size - i * PIECE).min(PIECE) / 4;
-        // SAFETY: a piece of the `size` bytes.
-        unsafe { texel.fill(to.at(i * PIECE, 0, 0), 4, words) };
-    });
+pub unsafe fn fill(crew: &dyn Crew, to: Grid, texel: &Texel, ranges: &[[usize; 2]]) {
+    for &[start, end] in ranges {
+        rows(crew, (end - start).div_ceil(PIECE), PIECE, &|i| {
+            let at = start + i * PIECE;
+            // SAFETY: a piece of the range.
+            unsafe { texel.fill(to.at(at, 0, 0), texel.count, (end - at).min(PIECE) / texel.count) };
+        });
+    }
 }
 
 /// Copies bytes.
@@ -300,43 +317,89 @@ pub fn plain(b: &Buffer) -> Grid {
     Grid { base: pointer(b), row: 0, slice: 0, step: 1 }
 }
 
-/// A resolve of samples to their middle.
+/// A resolve: one texel out of the samples of each.
 #[derive(Clone, Copy)]
 pub struct Resolve {
     from: Grid,
     to: Grid,
     size: [usize; 2],
     samples: usize,
+    /// How the plane's bytes are read and written.
     format: Format,
+    /// How many of them there are.
+    bytes: usize,
+    how: ResolveHow,
 }
 
 impl Resolve {
+    /// A whole mip, to the middle of its samples.
     pub fn new(from: &Part, to: &Part, format: Format) -> Resolve {
         let d = &from.texture.desc;
-        let size = [d.width, d.height].map(|s| side(s, from.mip) as usize);
-        Resolve { from: texture_grid(from), to: texture_grid(to), size, samples: d.samples as usize, format }
+        let area = Area { x0: 0, y0: 0, z0: 0, x1: side(d.width, from.mip), y1: side(d.height, from.mip), z1: 1 };
+        Resolve::area(from, &area, to, [0; 2], format, ResolveHow::Average)
+    }
+
+    pub fn area(from: &Part, area: &Area, to: &Part, at: [u32; 2], format: Format, how: ResolveHow) -> Resolve {
+        let (whole, samples) = (from.texture.desc.format, from.texture.desc.samples);
+        Resolve {
+            from: texture_grid(from).from([area.x0 * samples, area.y0, 0]),
+            to: texture_grid(to).from([at[0], at[1], 0]),
+            size: [area.x1 - area.x0, area.y1 - area.y0].map(|n| n as usize),
+            samples: samples as usize,
+            format: match (whole, from.plane) {
+                (Format::D24UnormS8 | Format::D32FloatS8, 1) => Format::R8Uint,
+                (Format::D24UnormS8, _) => Format::R24UnormX8,
+                (Format::D32FloatS8, _) => Format::D32Float,
+                _ => format,
+            },
+            bytes: plane_bytes(whole, from.plane).1,
+            how,
+        }
     }
 
     /// # Safety
     /// As for [`Copy::run`].
     pub unsafe fn run(&self, crew: &dyn Crew) {
         let [wide, high] = self.size;
-        let step = self.from.step;
-        let share = 1.0 / self.samples as f32;
-        rows(crew, high, wide * self.samples * step, &|y| {
+        let size = bytes(self.format) as usize;
+        rows(crew, high, wide * self.samples * self.from.step, &|y| {
             for x in 0..wide {
-                // SAFETY: a pixel of both, inside row `y`; `from` is only read.
-                let (from, to) = unsafe {
-                    let from = core::slice::from_raw_parts(self.from.at(x * self.samples, y, 0), self.samples * step);
-                    (from, core::slice::from_raw_parts_mut(self.to.at(x, y, 0), step))
-                };
-                let mut sum = [0.0; 4];
-                for sample in from.chunks_exact(step) {
-                    let v = load(self.format, sample).map(f32::from_bits);
-                    sum.iter_mut().zip(v).for_each(|(s, v)| *s += v);
+                // SAFETY: a pixel of both, inside row `y`; `from` is only
+                // read. A texel is as long as its format says, whichever plane.
+                unsafe {
+                    let sample = |s: usize| self.from.at(x * self.samples + s, y, 0).cast_const();
+                    let to = self.to.at(x, y, 0);
+                    if self.how == ResolveHow::First {
+                        copy_nonoverlapping(sample(0), to, self.bytes);
+                        continue;
+                    }
+                    let values = (0..self.samples).map(|s| load(self.format, core::slice::from_raw_parts(sample(s), size)));
+                    store(self.format, self.one(values), core::slice::from_raw_parts_mut(to, size));
                 }
-                store(self.format, sum.map(|s| (s * share).to_bits()), to);
             }
         });
+    }
+
+    /// One value out of the samples', each channel by itself.
+    fn one(&self, values: impl Iterator<Item = [u32; 4]>) -> [u32; 4] {
+        let less = |a: u32, b: u32| match opos_texture::kind(self.format) {
+            Kind::Float => f32::from_bits(a) < f32::from_bits(b),
+            Kind::Uint => a < b,
+            Kind::Sint => (a as i32) < b as i32,
+        };
+        let best = |better: &dyn Fn(u32, u32) -> bool, values: &mut dyn Iterator<Item = [u32; 4]>| {
+            values.reduce(|all, v| core::array::from_fn(|c| if better(v[c], all[c]) { v[c] } else { all[c] })).unwrap_or_default()
+        };
+        let mut values = values;
+        match self.how {
+            ResolveHow::Min => best(&less, &mut values),
+            ResolveHow::Max => best(&|a, b| less(b, a), &mut values),
+            ResolveHow::Average | ResolveHow::First => {
+                let mut sum = [0.0; 4];
+                values.for_each(|v| sum.iter_mut().zip(v).for_each(|(s, v)| *s += f32::from_bits(v)));
+                let share = 1.0 / self.samples as f32;
+                sum.map(|s| (s * share).to_bits())
+            }
+        }
     }
 }

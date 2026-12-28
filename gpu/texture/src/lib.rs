@@ -27,7 +27,7 @@ mod srgb;
 mod view;
 
 pub use block::block;
-pub use format::{Kind, blocks, bytes, from_number, kind, load, store};
+pub use format::{Kind, blocks, bytes, from_number, kind, load, store, store_bits};
 pub use help::HELP;
 pub use layout::layout;
 pub use sampler::{Borders, borders, pack_sampler};

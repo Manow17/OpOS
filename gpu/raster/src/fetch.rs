@@ -36,7 +36,7 @@ impl Assembly {
     /// # Safety
     /// The index buffer is valid.
     pub unsafe fn new(p: &Plan) -> Assembly {
-        let (d, topology) = (p.d, p.d.state.topology);
+        let (d, topology) = (p.d, p.d.topology);
         let mut a = Assembly { topology, runs: Vec::new(), primitives: 0 };
         let mut add = |first: u32, end: u32| {
             let n = primitives(topology, end - first);

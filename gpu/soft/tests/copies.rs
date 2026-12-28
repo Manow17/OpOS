@@ -423,3 +423,177 @@ fn predicates() {
     });
     assert_eq!((read_words(&first), read_words(&second)), (vec![1; 64], vec![0; 64]));
 }
+
+/// What WARP leaves in a texel cleared to these bits, and to these numbers.
+const BITS: [u32; 4] = [0xF1F2_F301, 0xE1E2_E302, 0xD1D2_D303, 0xC1C2_C305];
+const NUMBERS: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
+const STORED: &[(Format, &[u8], &[u8])] = &[
+    (Rgba32Uint, &[0x01, 0xF3, 0xF2, 0xF1, 0x02, 0xE3, 0xE2, 0xE1, 0x03, 0xD3, 0xD2, 0xD1, 0x05, 0xC3, 0xC2, 0xC1], &[]),
+    (Rgba16Float, &[0x01, 0xF3, 0x02, 0xE3, 0x03, 0xD3, 0x05, 0xC3], &[0, 0x34, 0, 0x38, 0, 0x3A, 0, 0x3C]),
+    (Rgb10a2Unorm, &[0x01, 0x0B, 0x3C, 0x70], &[0x00, 0x01, 0xF8, 0xEF]),
+    (R11g11b10Float, &[0x01, 0x13, 0xD8, 0xC0], &[0x40, 0x03, 0x1C, 0x74]),
+    (Rgba8Unorm, &[1, 2, 3, 5], &[0x40, 0x80, 0xBF, 0xFF]),
+    (Rgba8Sint, &[1, 2, 3, 5], &[]),
+    (Bgra8Unorm, &[3, 2, 1, 5], &[0xBF, 0x80, 0x40, 0xFF]),
+    (R16Snorm, &[0x01, 0xF3], &[0x00, 0x20]),
+    (R8Unorm, &[1], &[0x40]),
+    (A8Unorm, &[5], &[0xFF]),
+    (B5g6r5Unorm, &[0x43, 0x08], &[0x17, 0x44]),
+];
+
+fn stored(r: &mut Random) -> (Format, ClearValue, &'static [u8]) {
+    let (format, bits, numbers) = r.pick(STORED);
+    if numbers.is_empty() || r.below(2) == 0 { (format, ClearValue::Bits(BITS), bits) } else { (format, ClearValue::Float(NUMBERS), numbers) }
+}
+
+#[test]
+fn clears_of_views_of_textures() {
+    let rig = Rig::new();
+    let mut r = Random(8);
+    for turn in 0..400 {
+        let (format, value, texel) = stored(&mut r);
+        let desc = random_desc(&mut r, format, usage::STORAGE);
+        let texture = rig.texture(desc);
+        r.fill(bytes_mut(&texture.memory));
+        let p = random_part(&mut r, &texture);
+        let deep = desc.dimension == Dimension::D3;
+        let all = if deep { mip_size(&p)[2] } else { desc.layers };
+        let p = Part { layer: r.below(all), ..p };
+        let target = Attachment { layers: r.from(1, all - p.layer), format, part: p };
+        let areas = random_rectangles(&mut r, mip_size(&target.part));
+        let mut want = bytes(&texture.memory).to_vec();
+        for at in cleared(&target, &areas) {
+            want[at..at + texel.len()].copy_from_slice(texel);
+        }
+        let dimension = if deep { Dimension::D3 } else { Dimension::D2 };
+        let Attachment { part: Part { mip, layer, .. }, layers, .. } = target;
+        let view = ViewDesc::Texture { texture: texture.clone(), format, dimension, mip, mips: 1, layer, layers, plane: 0, swizzle: [0, 1, 2, 3], write: true };
+        rig.one(Command::ClearStorage { view, value, areas: areas.clone() });
+        assert!(bytes(&texture.memory) == want, "turn {turn}: {desc:?} {value:?} {areas:?}");
+    }
+}
+
+#[test]
+fn clears_of_views_of_buffers() {
+    let rig = Rig::new();
+    let mut r = Random(9);
+    for turn in 0..400 {
+        // Structures and raw words take the first number in every word.
+        let word: &[u8] = &BITS[0].to_le_bytes();
+        let (format, stride, value, texel) = match r.below(3) {
+            0 => (Unknown, 0, ClearValue::Bits(BITS), word),
+            1 => (Unknown, r.from(1, 20) * 4, ClearValue::Bits(BITS), word),
+            _ => {
+                let (format, value, texel) = stored(&mut r);
+                (format, 0, value, texel)
+            }
+        };
+        let step = if stride == 0 { texel.len() as u32 } else { stride };
+        // The longest take the crew's threads.
+        let elements = if r.below(20) == 0 { (2 << 20) / step } else { r.from(1, 100) };
+        let mut buffer = rig.device.buffer(u64::from(elements * step) + 64).unwrap();
+        r.fill(bytes_mut(&buffer.memory));
+        (buffer.offset, buffer.size) = (u64::from(r.below(4)) * 16, u64::from(elements * step));
+        let areas: Vec<[i32; 4]> = (0..r.below(4))
+            .map(|_| {
+                let (from, to) = random_side(&mut r, elements, 1);
+                [from as i32, 0, to as i32, 1]
+            })
+            .collect();
+        let mut want = bytes(&buffer.memory).to_vec();
+        for i in (0..elements).filter(|&i| areas.is_empty() || areas.iter().any(|a| (a[0]..a[2]).contains(&(i as i32)))) {
+            let at = buffer.offset as usize + (i * step) as usize;
+            want[at..at + step as usize].chunks_mut(texel.len()).for_each(|t| t.copy_from_slice(texel));
+        }
+        let view = ViewDesc::Buffer { buffer: buffer.clone(), stride, format, write: true, counter: None };
+        rig.one(Command::ClearStorage { view, value, areas: areas.clone() });
+        assert!(bytes(&buffer.memory) == want, "turn {turn}: {elements} of {format:?}, stride {stride}, {areas:?}");
+    }
+}
+
+/// Areas of samples to anywhere in another texture, of colour, depth and
+/// stencil, in each of the four ways.
+#[test]
+fn resolves_of_areas() {
+    let rig = Rig::new();
+    let mut r = Random(10);
+    let formats = [R8Unorm, Rgba8Unorm, Rgba8Srgb, Rgba8Uint, Rg16Sint, R16Snorm, Rgba16Float, Rgba32Float, D16Unorm, D32Float, D24UnormS8, D32FloatS8];
+    for turn in 0..400 {
+        let format = r.pick(&formats);
+        let deep = DEPTHS.contains(&format);
+        let usage = if deep { usage::DEPTH } else { usage::TARGET };
+        let samples = r.pick(&[2, 4, 8]);
+        let from = rig.texture(TextureDesc { samples, layers: 2, ..flat(format, r.from(1, 40), r.from(1, 30), usage) });
+        let to = rig.texture(TextureDesc { mips: 2, layers: 2, ..flat(format, r.from(4, 60), r.from(4, 60), usage) });
+        r.fill(bytes_mut(&from.memory));
+        r.fill(bytes_mut(&to.memory));
+        let plane_of = if matches!(format, D24UnormS8 | D32FloatS8) { r.below(2) as u8 } else { 0 };
+        let (from, to) = (part(&from, 0, r.below(2), plane_of), part(&to, r.below(2), r.below(2), plane_of));
+        // What the plane's bytes are read as.
+        let (first, count, _) = plane(format, plane_of);
+        let seen = match format {
+            _ if plane_of == 1 => R8Uint,
+            D24UnormS8 => R24UnormX8,
+            D32FloatS8 | D32Float => R32Float,
+            _ => format,
+        };
+        let ([fw, fh, _], [tw, th, _]) = (mip_size(&from), mip_size(&to));
+        for at in (0..fh).flat_map(|y| (0..fw * samples).map(move |x| (x, y))).map(|(x, y)| place(&from, x, y, 0)) {
+            if matches!(seen, Rgba16Float | Rgba32Float | R32Float) {
+                // Numbers, no NaN; of depth between 0 and 1.
+                let value = [0; 4].map(|_: u32| (r.below(1 << 16) as f32 / 65536.0).to_bits());
+                let mut texel = [0; 16];
+                opos_texture::store(seen, value, &mut texel);
+                bytes_mut(&from.texture.memory)[at..at + count].copy_from_slice(&texel[..count]);
+            }
+        }
+        let ((x0, x1), (y0, y1)) = (random_side(&mut r, fw.min(tw), 1), random_side(&mut r, fh.min(th), 1));
+        let area = Area { x0, y0, z0: 0, x1, y1, z1: 1 };
+        let at = [r.below(tw - (x1 - x0) + 1), r.below(th - (y1 - y0) + 1)];
+        let whole = opos_texture::kind(seen) != opos_texture::Kind::Float;
+        let how = r.pick(&[ResolveHow::Min, ResolveHow::Max, ResolveHow::First, if whole { ResolveHow::First } else { ResolveHow::Average }]);
+        let before = bytes(&to.texture.memory).to_vec();
+        let source = bytes(&from.texture.memory).to_vec();
+        rig.one(Command::ResolveArea { from: from.clone(), area, to: to.clone(), at, format, how });
+        assert!(bytes(&from.texture.memory) == source, "turn {turn}: the source changed");
+        let mut rest = bytes(&to.texture.memory).to_vec();
+        // A channel as a number that both kinds fit in.
+        let number = |v: u32| match opos_texture::kind(seen) {
+            opos_texture::Kind::Float => f64::from(f32::from_bits(v)),
+            opos_texture::Kind::Uint => f64::from(v),
+            opos_texture::Kind::Sint => f64::from(v as i32),
+        };
+        let load = |memory: &[u8], at: usize| {
+            let mut texel = [0; 16];
+            texel[..count].copy_from_slice(&memory[at..at + count]);
+            opos_texture::load(seen, &texel).map(number)
+        };
+        for (x, y, _) in each(&area, 1) {
+            let values: Vec<[f64; 4]> = (0..samples).map(|s| load(&source, place(&from, (x0 + x) * samples + s, y0 + y, 0) + first)).collect();
+            let t = place(&to, at[0] + x, at[1] + y, 0) + first;
+            let got = load(&rest, t);
+            for c in 0..4 {
+                let all = values.iter().map(|v| v[c]);
+                let (want, near) = match how {
+                    ResolveHow::Min => (all.fold(f64::MAX, f64::min), 0.0),
+                    ResolveHow::Max => (all.fold(f64::MIN, f64::max), 0.0),
+                    ResolveHow::First => (values[0][c], 0.0),
+                    ResolveHow::Average => {
+                        // A step of the format, where the sum falls between two.
+                        let step = match seen {
+                            Rgba32Float | R32Float | R24UnormX8 => 1e-6,
+                            R16Snorm | D16Unorm => 1.0 / 32767.0,
+                            Rgba16Float => 1.0 / 1024.0,
+                            Rgba8Srgb if c < 3 => 0.0092,
+                            _ => 1.0 / 255.0,
+                        };
+                        (all.sum::<f64>() / f64::from(samples), step)
+                    }
+                };
+                assert!((got[c] - want).abs() <= near, "turn {turn}: {format:?} plane {plane_of}, {samples} samples, {how:?} at {x}, {y}: {got:?} of {values:?}");
+            }
+            rest[t..t + count].copy_from_slice(&before[t..t + count]);
+        }
+        assert!(rest == before, "turn {turn}: {format:?} plane {plane_of}: written beside the area");
+    }
+}

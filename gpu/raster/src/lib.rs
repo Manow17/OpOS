@@ -67,7 +67,7 @@ mod vertex;
 
 use core::sync::atomic::AtomicU32;
 use opos_gputypes::backend::Crew;
-use opos_gputypes::{Format, GraphicsDesc, ROOT_WORDS, Viewport};
+use opos_gputypes::{Format, GraphicsDesc, ROOT_WORDS, Topology, Viewport};
 use opos_shader::run::{Help, Program};
 
 pub use cover::SAMPLES;
@@ -97,6 +97,8 @@ pub struct Stream {
 /// One draw with everything it needs.
 pub struct Drawing<'a> {
     pub state: &'a GraphicsDesc,
+    /// Counts in place of the state's.
+    pub topology: Topology,
     pub vertex: &'a dyn Program,
     pub pixel: Option<&'a dyn Program>,
     pub color: [Option<Plane>; 8],

@@ -302,3 +302,90 @@ fn a_list_of_another_kind_is_refused() {
     let queue = device.queue(QUEUE_GRAPHICS).unwrap();
     assert!(queue.submit(&[&copy], &[], &[]).is_err());
 }
+
+/// What `Checks::Safe` lets through: states of any numbers, and draws that
+/// lack this or that. It becomes a batch like any other.
+#[test]
+fn safe_lists_of_any_numbers() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 8) % n
+    };
+    let (device, told) = recorder();
+    let queue = device.queue(QUEUE_GRAPHICS).unwrap();
+    let texture = |format, usage| device.texture(&TextureDesc { dimension: Dimension::D2, format, width: 64, height: 32, depth: 1, layers: 1, mips: 1, samples: 1, usage }).unwrap();
+    let (color, depth) = (texture(Format::Rgba8Unorm, usage::TARGET), texture(Format::D32Float, usage::DEPTH));
+    let bytes = device.buffer(4096).unwrap();
+    let keep = StencilFace { fail: StencilOp::Keep, depth_fail: StencilOp::Keep, pass: StencilOp::Keep, test: Compare::Always };
+    let vertex = Arc::new(opos_shader::read("shader vertex in 0 xy flat out 0 xyzw flat position 0 {
+        v0 f32 = input 0 x v1 f32 = input 0 y v2 f32 = const 0.0 v3 f32 = const 1.0
+        output 0 x v0 output 0 y v1 output 0 z v2 output 0 w v3
+    }").unwrap());
+    let pixel = Arc::new(opos_shader::read("shader pixel out 0 xyzw flat 0 { v0 f32 = const 1.0 output 0 x v0 output 0 y v0 output 0 z v0 output 0 w v0 }").unwrap());
+    let pipelines = [None, Some(Compare::Less)].map(|test| {
+        let desc = GraphicsDesc {
+            vertex: vertex.clone(),
+            middle: None,
+            pixel: Some(pixel.clone()),
+            elements: vec![Element { slot: 0, format: Format::Rg32Float, offset: 0, instances: 0, input: 0 }],
+            topology: Topology::Triangles,
+            strip_cut: false,
+            raster: Raster { wire: false, cull: Cull::None, front_ccw: false, bias: 0, bias_clamp: 0.0, bias_slope: 0.0, clip_depth: true },
+            depth: Depth { test, write: test.is_some(), stencil: false, read_mask: 255, write_mask: 255, front: keep, back: keep },
+            depth_format: if test.is_some() { Format::D32Float } else { Format::Unknown },
+            targets: vec![Target { format: Format::Rgba8Unorm, blend: None, logic: None, mask: 15 }],
+            alpha_to_coverage: false,
+            samples: 1,
+            sample_mask: !0,
+        };
+        device.graphics(&desc).unwrap()
+    });
+    let (at, mut draws) = (bytes.memory.address + bytes.offset, 0);
+    for turn in 0..500 {
+        let mut list = device.list_with(QUEUE_GRAPHICS, Hold::Everything, opos_gpu::Checks::Safe);
+        if turn % 4 != 0 {
+            // All that a draw needs, for what follows to change.
+            list.push(Command::Pipeline(pipelines[0].clone()));
+            list.targets(&[&color], None);
+            list.push(Command::Vertices { slot: 0, address: at, size: 4096, stride: 8 });
+        }
+        for _ in 0..=below(16) {
+            let kind = below(12);
+            let any = [0, 1, 7, 0x7FFF_FFFF, 0x8000_0000, u32::MAX, 0x7FC0_0000, 0x7F80_0000, 0x4280_0000, below(1 << 32) as u32];
+            let mut number = || any[below(10) as usize];
+            list.push(match kind {
+                0 => Command::Pipeline(pipelines[number() as usize % 2].clone()),
+                1 => Command::Targets { color: vec![(number() % 4 != 0).then(|| attached(&color))], depth: (number() % 2 == 0).then(|| attached(&depth)) },
+                2 => Command::Viewports((0..number() % 20).map(|_| [0; 6].map(|_: u32| f32::from_bits(number()))).map(|[x, y, width, height, near, far]| Viewport { x, y, width, height, near, far }).collect()),
+                3 => Command::Scissors((0..number() % 20).map(|_| [0; 4].map(|_: u32| number() as i32)).collect()),
+                4 => Command::Vertices { slot: number() % 40, address: at + u64::from(number()), size: number(), stride: number() },
+                5 => Command::Indices { address: at + u64::from(number()), size: number(), wide: number() % 2 == 0 },
+                6 => Command::Topology([Topology::TriangleStrip, Topology::Lines, Topology::TriangleFan][number() as usize % 3]),
+                7 => Command::ClearColor { target: attached(&color), color: [f32::from_bits(number()); 4], areas: vec![[0; 4].map(|_: u32| number() as i32)] },
+                8 => Command::DrawIndexed { indices: number(), instances: number(), first: number(), base: number() as i32, first_instance: number() },
+                9 => Command::ClearDepth { target: attached(&depth), depth: Some(f32::from_bits(number())), stencil: None, areas: vec![] },
+                10 => Command::StencilRef(number() as u8),
+                _ => Command::Draw { vertices: number(), instances: number(), first: number(), first_instance: number() },
+            });
+            if turn % 2 == 0 {
+                list.push(Command::Draw { vertices: 3, instances: 1, first: 0, first_instance: 0 });
+            }
+        }
+        let list = list.finish().unwrap_or_else(|e| panic!("list {turn}: {e:?}"));
+        queue.submit(&[&list], &[], &[]).unwrap();
+        queue.idle().unwrap();
+        let told = std::mem::take(&mut *told.lock().unwrap());
+        // One list alone is the batch itself.
+        ends(&told);
+        rules(&told);
+        draws += told.iter().filter(|t| t.code() == PRIMITIVE).count();
+    }
+    assert!(draws > 100, "only {draws} draws");
+}
+
+fn attached(t: &Texture) -> Attachment {
+    Attachment { part: Part { texture: t.clone(), mip: 0, layer: 0, plane: 0 }, format: t.desc.format, layers: 1 }
+}

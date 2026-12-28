@@ -26,7 +26,8 @@ pub mod dirty {
     pub const CONSTANT: u32 = 64;
     pub const STENCIL: u32 = 128;
     pub const TARGETS: u32 = 256;
-    pub const ALL: u32 = 511;
+    pub const TOPOLOGY: u32 = 512;
+    pub const ALL: u32 = 1023;
 }
 
 /// The band around the middle of the coordinates in which nothing is clipped,
@@ -72,6 +73,8 @@ pub struct Range {
 #[derive(Clone, Default)]
 pub struct Drawing {
     pub pipeline: Option<Arc<dyn Pipeline>>,
+    /// In place of the pipeline's, as the hardware numbers them.
+    pub topology: Option<u32>,
     pub root: Root,
     /// With the stride.
     pub vertices: [(Range, u32); 32],
@@ -102,6 +105,11 @@ impl Drawing {
         let any = |bits: u32| new & bits != 0;
         if any(dirty::PIPELINE) {
             e.batch.words.extend(&p.words);
+        }
+        if let Some(topology) = self.topology.filter(|_| any(dirty::PIPELINE | dirty::TOPOLOGY)) {
+            e.batch.put(&vf_topology::FORM, |f| {
+                f.set(vf_topology::PRIMITIVE_TOPOLOGY_TYPE, topology);
+            });
         }
         if any(dirty::PIPELINE | dirty::TARGETS) {
             // Another surface under the same number (2a:1127), another depth.
