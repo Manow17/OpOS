@@ -12,6 +12,7 @@ pub const POINTS: usize = 1025;
 /// What 0 to 1 become, in equal steps.
 pub type Ramp = [DXGI_RGB; POINTS];
 
+/// Of one size and one queue, by whose fence it counts.
 pub struct Colors {
     blit: Blit,
     /// Format 89: ten bits from -0.75 to 1.25.
@@ -64,11 +65,6 @@ impl Colors {
     pub fn submitted(&mut self, fence: &Fence, value: u64) {
         self.blit.close(value);
         self.blit.reached(fence.value());
-    }
-
-    /// Another queue counts by another fence. (Its lists hold what they use.)
-    pub fn forget(&mut self, gpu: &Arc<Gpu>) {
-        self.blit = Blit::new(gpu);
     }
 }
 

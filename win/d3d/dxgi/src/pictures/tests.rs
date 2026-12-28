@@ -14,11 +14,38 @@ unsafe extern "system" {
     fn CloseHandle(handle: usize) -> i32;
 }
 
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn CreateWindowExW(more: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: usize, menu: usize, module: usize, with: usize) -> usize;
+    fn DestroyWindow(window: usize) -> i32;
+}
+
+/// A window that is never shown. (Without one a present goes nowhere, and
+/// that is a success.)
+struct Hidden(usize);
+
+impl Hidden {
+    fn new() -> Hidden {
+        const WS_POPUP: u32 = 0x8000_0000;
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: a class of the system's, and no more pointers.
+        let window = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 24, 9, 0, 0, 0, 0) };
+        assert_ne!(window, 0);
+        Hidden(window)
+    }
+}
+
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        // SAFETY: this thread's.
+        unsafe { DestroyWindow(self.0) };
+    }
+}
+
 const DISCARD: Model = Model::Discard;
 const SEQUENTIAL: Model = Model::Sequential;
 const FLIP_SEQUENTIAL: Model = Model::FlipSequential;
 const FLIP_DISCARD: Model = Model::FlipDiscard;
-const SECOND: i64 = 10_000_000;
 
 fn device(queue: bool) -> Arc<Drawing> {
     Device::new(default_adapter(true).unwrap(), queue).unwrap().draws().clone()
@@ -246,17 +273,88 @@ fn another_size_starts_anew() {
     }
 }
 
+/// Two presents, until the first is on the screen: then no other chain has the
+/// window, and a chain that lost it before has a new one of the kernel's.
+fn take_window(chain: &mut Pictures) {
+    assert_eq!((chain.present(1, 0, &[]), chain.present(1, 0, &[])), (S_OK, S_OK));
+    assert!(chain.made.chain.released().wait(1, 50_000_000).unwrap());
+    assert_eq!(chain.made.presents, 2);
+}
+
 /// Two of the older kind on one window: each gets it back with its present.
 #[test]
 fn chains_take_turns_at_a_window() {
     let draws = device(false);
-    let new = || Pictures::new(draws.clone(), Pace::Device(Arc::default()), 0x4_0000_0001, &desc(DISCARD, 1)).unwrap();
+    let window = Hidden::new();
+    let new = || Pictures::new(draws.clone(), Pace::Device(Arc::default()), window.0, &desc(DISCARD, 1)).unwrap();
     let mut two = [new(), new()];
     for n in 0..6 {
         let chain = &mut two[n % 2];
         draw(&draws, chain, n as u32);
-        assert_eq!(chain.present(1, 0, &[]), S_OK, "present {n}");
-        assert!(chain.made.chain.released().wait(0, SECOND).unwrap());
+        take_window(chain);
+        assert_eq!(frame_in(&draws, chain.made.chain.texture(0)), n as u32);
     }
-    assert_eq!((two[0].count(), two[1].count()), (3, 3));
+    assert_eq!((two[0].count(), two[1].count()), (6, 6));
+}
+
+/// An older kind may come to a flip's window. The flip takes it back, and who
+/// waits for its object gets one for each present all the same.
+#[test]
+fn a_flip_takes_its_window_back() {
+    let draws = device(false);
+    for buffers in [5, 3] {
+        let window = Hidden::new();
+        let waitable = Waitable::new().unwrap();
+        let handle = waitable.handle();
+        // SAFETY: our own handle.
+        let there = |ms| unsafe { WaitForSingleObject(handle, ms) } == 0;
+        let mut flip = Pictures::new(draws.clone(), Pace::Own(waitable), window.0, &desc(FLIP_SEQUENTIAL, buffers)).unwrap();
+        let mut other = Pictures::new(draws.clone(), Pace::Device(Arc::default()), window.0, &desc(DISCARD, 1)).unwrap();
+        assert!(there(0));
+        let mut frame = 0;
+        for round in 0..3 {
+            // More of them in the first round than ever again.
+            for n in 0..6 - 2 * round {
+                frame += 1;
+                draw(&draws, &flip, frame);
+                assert_eq!(flip.present(1, 0, &[]), S_OK, "x{buffers}, round {round}, present {n}");
+                assert!(there(5000), "x{buffers}, round {round}, present {n}");
+            }
+            assert!(!there(50), "x{buffers}, round {round}: one too many");
+            take_window(&mut other);
+        }
+        // Its buffers went round as if nothing had been.
+        let last = buffers as usize - 1;
+        assert_eq!((flip.count(), frame_in(&draws, flip.made.texture(last))), (frame, frame));
+        // SAFETY: as above.
+        assert_eq!(unsafe { CloseHandle(handle) }, 1);
+    }
+}
+
+/// Buffers that no device makes.
+struct Never(Arc<Drawing>);
+
+impl Draws for Never {
+    fn gpu(&self) -> &Arc<opos_d3d_common::Gpu> {
+        self.0.gpu()
+    }
+    fn buffers(&self, _: &[Texture], _: &ChainDesc) -> Result<Vec<Box<dyn BackBuffer>>, i32> {
+        Err(DXGI_ERROR_UNSUPPORTED)
+    }
+    fn finish(&self, _: &mut dyn FnMut(&mut List)) -> Result<(Fence, u64), i32> {
+        Err(DXGI_ERROR_UNSUPPORTED)
+    }
+    fn removed(&self) -> i32 {
+        S_OK
+    }
+}
+
+#[test]
+fn a_size_that_fails_changes_nothing() {
+    let draws = device(true);
+    let mut chain = chain(&draws, &desc(FLIP_DISCARD, 3));
+    assert_eq!(chain.present(1, 0, &[]), S_OK);
+    assert_eq!(chain.resize_with(Arc::new(Never(draws.clone())), &desc(FLIP_DISCARD, 2)), DXGI_ERROR_UNSUPPORTED);
+    draw(&draws, &chain, 9);
+    assert_eq!((chain.index(), chain.desc.buffers, chain.present(1, 0, &[]), chain.count()), (1, 3, S_OK, 2));
 }

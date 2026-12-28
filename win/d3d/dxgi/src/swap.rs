@@ -133,10 +133,10 @@ impl SwapChain {
             Ok(desc) => desc,
             Err(why) => return why,
         };
-        if let Some(source) = with {
-            pictures.draw_with(source.draws);
-        }
-        let answer = pictures.resize(&desc);
+        let answer = match with {
+            Some(source) => pictures.resize_with(source.draws, &desc),
+            None => pictures.resize(&desc),
+        };
         if answer == S_OK {
             about.asked = new;
             about.source = [new.desc.Width, new.desc.Height];

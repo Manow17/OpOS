@@ -190,20 +190,35 @@ impl Pictures {
         if self.made.fixed { self.made.first as u32 } else { 0 }
     }
 
-    /// From now on another queue of the device's shows them.
-    pub fn draw_with(&mut self, draws: Arc<dyn Draws>) {
-        self.draws = draws;
-        self.colors.forget(self.draws.gpu());
-    }
-
     /// The ramp of the screen it fills. (Not of light: floats stay.)
     pub fn ramp(&mut self, ramp: Option<Arc<Ramp>>) -> Result<(), i32> {
         let ramp = ramp.filter(|_| self.desc.format != Format::Rgba16Float);
         if self.colors.set(ramp) && self.colors.change() && self.made.own.is_empty() {
-            self.over();
-            self.made.copied(&*self.draws, self.window, &self.desc)?;
+            self.renew()?;
         }
         Ok(())
+    }
+
+    /// Goes on with a new chain of the kernel's, into which it copies.
+    fn renew(&mut self) -> Result<(), i32> {
+        self.made.copied(&*self.draws, self.window, &self.desc)?;
+        self.over();
+        Ok(())
+    }
+
+    /// `resize`, and from then on `draws` shows them: another queue of the
+    /// device's. What fails changes nothing.
+    pub fn resize_with(&mut self, draws: Arc<dyn Draws>, desc: &ChainDesc) -> i32 {
+        // The old pictures stay until the first new one.
+        let made = match Made::new(&*draws, self.window, desc) {
+            Ok(made) => made,
+            Err(why) => return why,
+        };
+        self.over();
+        self.unbind();
+        self.colors = Colors::new(draws.gpu(), desc.number);
+        (self.made, self.desc, self.draws) = (made, *desc, draws);
+        S_OK
     }
 
     /// The kernel's chain gives nothing back any more.
@@ -281,17 +296,19 @@ impl Pictures {
         let (mut fence, mut value) = self.finish()?;
         if let Err(why) = self.made.chain.present_part(self.made.picture, (&fence, value), interval, damage) {
             if sys::IsWindow(self.window) == 0 {
-                // Presents to a window that is gone succeed.
+                // Presents to a window that is gone succeed. The picture
+                // stays the program's; the screen's use of it is over like
+                // that of one that was shown, and `record` takes both alike.
                 if let Some(waitable) = self.pace.waitable() {
                     waitable.skipped();
                 }
                 return Ok(());
             }
-            if self.made.own.is_empty() || matches!(why, Error::Lost) {
+            if matches!(why, Error::Lost) {
                 return Err(code(why));
             }
             // Another chain took the window; this one takes it back.
-            self.made.copied(&*self.draws, self.window, &self.desc)?;
+            self.renew()?;
             (fence, value) = self.finish()?;
             self.made.chain.present_part(self.made.picture, (&fence, value), interval, &[]).map_err(code)?;
         }
@@ -343,18 +360,7 @@ impl Presents for Pictures {
     }
 
     fn resize(&mut self, desc: &ChainDesc) -> i32 {
-        // The old pictures stay until the first new one.
-        let made = match Made::new(&*self.draws, self.window, desc) {
-            Ok(made) => made,
-            Err(why) => return why,
-        };
-        self.over();
-        self.unbind();
-        if self.desc.number != desc.number {
-            self.colors = Colors::new(self.draws.gpu(), desc.number);
-        }
-        (self.made, self.desc) = (made, *desc);
-        S_OK
+        self.resize_with(self.draws.clone(), desc)
     }
 
     fn shown(&self) -> Result<Shown, i32> {
