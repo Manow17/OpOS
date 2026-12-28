@@ -8,9 +8,12 @@
 //!   Direct3D 9 has in them;
 //! * `link.rs`: [`link`], one stage's outputs to the next one's inputs;
 //! * `pipelines.rs`: [`Pipelines`], by everything that chooses one;
-//! * `private.rs`: [`Private`], what a program keeps with an object;
+//! * `private.rs`: [`Private`], what programs keep with an object (its counts are
+//!   `opos_d3d_abi`'s: `Counts`, `Object`, `Held`);
 //! * `workers.rs`: [`Workers`], threads that translate and compile;
 //! * `ring.rs`: [`Ring`], memory written once and read soon after;
+//! * `blit.rs`: [`Blit`], mips, stretched copies, resolves and clears, and depth with
+//!   stencil in one texel ([`join`], [`split`]);
 //! * `tracker.rs`: [`Tracker`], the barriers of contexts that have none;
 //! * `sync.rs`: [`Lock`], [`Condition`] and [`Thread`], from kernel32 alone;
 //! * `table.rs`: a map that forgets.
@@ -21,6 +24,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod blit;
 mod device;
 mod formats;
 mod link;
@@ -36,9 +40,10 @@ mod tests;
 mod tracker;
 mod workers;
 
+pub use blit::{Blit, Drawn, Seen, Table, join, split};
 pub use device::{Gpu, gpu};
 pub use formats::{Formats, Shape, casts, format, sees, shape, stored};
-pub use link::link;
+pub use link::{Joined, link, link_out};
 pub use pipelines::Pipelines;
 pub use private::Private;
 pub use ring::{Ring, Slice};
