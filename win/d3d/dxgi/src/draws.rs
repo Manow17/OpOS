@@ -1,5 +1,7 @@
 //! Between DXGI and a device.
 
+use crate::latency::Pace;
+use crate::pictures::Pictures;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -8,8 +10,6 @@ use opos_com::Guid;
 use opos_d3d_common::Gpu;
 use opos_gpu::{Fence, List, Shown};
 use opos_gputypes::{Format, Texture};
-
-const DXGI_ERROR_UNSUPPORTED: i32 = 0x887A_0004_u32 as i32;
 
 /// What a swap chain asks of the device (or queue) it was made with.
 pub trait Draws: Send + Sync {
@@ -54,8 +54,9 @@ pub enum Model {
 }
 
 /// Direct3D 9's chains, and DXGI's.
-pub fn chain(_draws: Arc<dyn Draws>, _window: usize, _desc: &ChainDesc) -> Result<Box<dyn Presents>, i32> {
-    Err(DXGI_ERROR_UNSUPPORTED)
+pub fn chain(draws: Arc<dyn Draws>, window: usize, desc: &ChainDesc) -> Result<Box<dyn Presents>, i32> {
+    let pace = Pace::Device(Arc::default());
+    Ok(Box::new(Pictures::new(draws, pace, window, desc)?))
 }
 
 pub trait Presents: Send {
