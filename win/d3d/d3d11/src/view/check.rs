@@ -268,7 +268,8 @@ fn texture(role: Role, t: &Texture, mut ask: Ask) -> Option<(Ask, Look)> {
     let uses = t.child.device().gpu.formats().uses(ask.format);
     // Shaders see depth as numbers of one channel, not as depth.
     let depth = role == Role::Shader && uses & usage::DEPTH != 0;
-    if depth || uses & needs(role).0 == 0 || !casts(d.format, ask.format, role == Role::Access) {
+    let recast = role == Role::Target && t.recast && shape(ask.format)?.family == t.shape.family;
+    if depth || uses & needs(role).0 == 0 || !(casts(d.format, ask.format, role == Role::Access) || recast) {
         return None;
     }
     let cube = role == Role::Shader && d.misc & D3D11_RESOURCE_MISC_TEXTURECUBE != 0;

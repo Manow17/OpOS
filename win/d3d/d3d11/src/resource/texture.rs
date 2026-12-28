@@ -9,7 +9,7 @@ use opos_com::{E_INVALIDARG, Guid, S_FALSE};
 use opos_d3d_abi::d3d11::*;
 use opos_d3d_abi::dxgi::*;
 use opos_d3d_abi::{Face, Held, Object, S_OK};
-use opos_d3d_common::{Lock, Shape, format, stored};
+use opos_d3d_common::{Lock, Shape, format, shape, stored};
 use opos_gputypes::{Dimension, TextureDesc, usage};
 
 /// What the three kinds of description say, in one.
@@ -65,6 +65,8 @@ pub struct Texture {
     surface: Face<IDXGISurface2::Table>,
     pub desc: Desc,
     pub shape: Shape,
+    /// A swap chain's buffer, to be drawn to in every format of its family.
+    pub recast: bool,
     /// Of a staging texture: how its subresources lie in `Now::place`.
     pub linear: Option<Linear>,
     priority: Priority,
@@ -90,6 +92,19 @@ static SURFACE: IDXGISurface2::Table = IDXGISurface2::Of::<Texture>::TABLE;
 impl Texture {
     /// Of a description that was checked.
     pub fn new(device: &Device, desc: &Desc, shape: Shape, linear: Option<Linear>, picture: Option<Picture>, place: Option<Place>) -> Held<Texture> {
+        Texture::of(device, desc, shape, linear, Now { serial: 0, picture, place }, false)
+    }
+
+    /// A swap chain's buffer. Its picture has the format that the program's is
+    /// made in: DXGI's 89 has none of its own.
+    pub fn presented(device: &Device, desc: &Desc, picture: Picture) -> Option<Held<Texture>> {
+        let made = picture.texture.desc.format as u32;
+        let recast = device.gpu.formats().support11(made)[0] & D3D11_FORMAT_SUPPORT_BACK_BUFFER_CAST != 0;
+        let shape = shape(made)?;
+        Some(Texture::of(device, desc, shape, None, Now { serial: 0, picture: Some(picture), place: None }, recast))
+    }
+
+    fn of(device: &Device, desc: &Desc, shape: Shape, linear: Option<Linear>, now: Now, recast: bool) -> Held<Texture> {
         Held::new(|at| Texture {
             child: Child::new(device),
             one: Face::new(&ONE, at),
@@ -99,9 +114,10 @@ impl Texture {
             surface: Face::new(&SURFACE, at),
             desc: *desc,
             shape,
+            recast,
             linear,
             priority: Priority::new(),
-            now: Lock::new(Now { serial: 0, picture, place }),
+            now: Lock::new(now),
         })
     }
 
