@@ -28,10 +28,7 @@ class Device {
   public:
     IUnknown *device = nullptr;
 
-    // (d3d11/objects/backbuffers.cpp says it is a real one, as all are.)
-    enum Kind { REAL };
-
-    explicit Device(Kind = REAL) {
+    Device() {
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
         need("D3D11CreateDevice", D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION, &eleven, nullptr, &context));
         device = eleven;
