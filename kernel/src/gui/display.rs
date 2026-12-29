@@ -699,6 +699,12 @@ impl Device {
         self.waiting.is_some()
     }
 
+    /// Whether the screen may still read a picture that it is to leave (for
+    /// the self-tests).
+    pub fn reads_left_pictures(&self) -> bool {
+        !self.draw.lock().leaving.is_empty()
+    }
+
     /// A display event of the host: the screen takes the size it asks for.
     fn display_event(&self) {
         let Some(mode) = self.virtio().and_then(|s| s.host_changed()) else { return };

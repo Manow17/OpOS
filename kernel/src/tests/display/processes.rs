@@ -89,12 +89,16 @@ fn owner_killed_after_a_present() -> TestResult {
         check!(proc::wait_exit(&p, 60_000).is_some(), "a killed opcomp.exe did not end");
         check!(there && owner == Some(p.pid) && seen == 0xFF20_6040, "before the kill: a present {there}, the owner {owner:?}, a pixel {seen:#x}");
         console_is_back(&d)?;
+        // The screen reads the picture until its next vertical blank, and the
+        // reaper may have the program's last reference.
+        let program = Arc::downgrade(&p);
         drop(p);
-        let now = pmm::stats().free;
+        check!(soon(|| program.strong_count() == 0 && !d.reads_left_pictures()), "the program or its picture is still held after round {round}");
         if round == 0 {
-            free = now;
+            free = pmm::stats().free;
         }
-        check!(now + (1 << 20) > free, "{} bytes stay used after round {round}", free - now);
+        let back = soon(|| pmm::stats().free + (1 << 20) > free);
+        check!(back, "{} bytes stay used after round {round}", free.saturating_sub(pmm::stats().free));
     }
     answer(CHECK, true);
     Ok(())
