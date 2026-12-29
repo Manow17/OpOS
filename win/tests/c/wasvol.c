@@ -5,9 +5,10 @@
 
    Compared: the volumes of a new session and stream, counts against the
    mix format's channels, errors, and how the device's range, level, scalar
-   and step fit together. Not compared: the device's own values, and which
-   way the scalar bends. */
-// libs: ole32
+   and step fit together. Not compared: the device's own values, which way
+   the scalar bends, and how many channels a sound card sets beyond the
+   mix's (Windows tells the card's: six, where the mix has two). */
+// libs: ole32 user32
 #include "helpers/wasapi.h"
 
 static const GUID OWN = {0x0b0e5d10, 0x2101, 0x4222, {0x81, 1, 2, 3, 4, 5, 6, 7}};
@@ -103,6 +104,12 @@ static void stream_volumes(const char *what, IAudioClient *client, UINT32 mix)
     IAudioStreamVolume_Release(v);
 }
 
+static int in_opos(void)
+{
+    HMODULE m = GetModuleHandleA("win32u.dll");
+    return m && GetProcAddress(m, "OpOpenDisplay");
+}
+
 static void device_volume(UINT32 mix)
 {
     IAudioEndpointVolume *first = NULL;
@@ -129,7 +136,7 @@ static void device_volume(UINT32 mix)
     h2 = IAudioEndpointVolumeEx_QueryHardwareSupport(v, &hardware);
     h3 = IAudioEndpointVolumeEx_GetChannelCount(v, &count);
     printf("mute %s, 0 or 1: %d; hardware %s, only known bits: %d; channels %s, the mix's: %d\n", hr(h1), mute == 0 || mute == 1, hr(h2),
-           (hardware & ~7ul) == 0, hr(h3), count == mix);
+           (hardware & ~7ul) == 0, hr(h3), in_opos() ? count == mix : count >= mix);
     int within = 1;
     for (UINT i = 0; i < count; i++) {
         float l = 99, s = 99, a = 99, b = 99, c = 99;
@@ -216,6 +223,8 @@ int main(void)
     IUnknown_Release(service);
 
     puts("-- the device");
+    // (win32u.dll is there once user32.dll is.)
+    GetDesktopWindow();
     device_volume(mix->nChannels);
 
     IAudioClient_Release(client);
