@@ -5,7 +5,7 @@ use super::lex::{LINE_END, Piece};
 use super::Pre;
 use crate::Input;
 use crate::names::{Name, Names, kw};
-use crate::report::{Got, Report, Span, Stop, Treat};
+use crate::report::{Got, Report, Span, Treat};
 use crate::token::{Punct, Tok};
 use alloc::format;
 use alloc::string::String;
@@ -37,9 +37,6 @@ pub fn print(input: &mut Input, names: &mut Names, report: &mut Report) -> Got<V
     }
     report.treat = before;
     let text = made?;
-    if !report.good() {
-        return Err(Stop);
-    }
     Ok(all.chars().chain(text.chars()).map(|c| c as u8).collect())
 }
 

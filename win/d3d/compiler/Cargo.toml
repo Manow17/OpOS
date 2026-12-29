@@ -17,3 +17,8 @@ opos-dxcontainer = { path = "../../../gpu/d3d/container" }
 opos-dxbc = { path = "../../../gpu/d3d/dxbc" }
 opos-hlsl = { path = "../hlsl" }
 opos-d3d-abi = { path = "../abi" }
+
+[dev-dependencies]
+opos-inflate = { path = "../../../desktop/inflate" }
+opos-shader = { path = "../../../gpu/shader" }
+opos-texture = { path = "../../../gpu/texture" }

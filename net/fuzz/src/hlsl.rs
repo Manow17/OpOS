@@ -152,12 +152,12 @@ impl Target for Source {
         let first = input.split(|&c| c == b'\n').next().unwrap_or_default();
         let named = first.strip_prefix(b"//").and_then(|p| PROFILES.into_iter().find(|n| n.as_bytes() == p));
         let profile = named.unwrap_or("ps_5_0");
-        let mut include = |name: &str, _| match name {
+        let mut include = |name: &str, _: bool, _: usize| match name {
             "world.hlsl" => Some(self.world.clone()),
             "self" => Some(input.to_vec()),
             _ => None,
         };
-        let mut asked = Input { source: input, name: "f", defines: &[("sample", "")][..usize::from(profile.contains("4_0"))], include: &mut include, entry: "main", profile, flags: 0 };
+        let mut asked = Input { source: input, name: "f", defines: &[("sample", "")][..usize::from(profile.contains("4_0"))], include: Some(&mut include), entry: "main", profile, flags: 0 };
         let text = preprocess(&mut asked);
         assert!(text.is_ok() || text.is_err_and(|e| !e.is_empty()), "no reason given");
         match read(&mut asked) {

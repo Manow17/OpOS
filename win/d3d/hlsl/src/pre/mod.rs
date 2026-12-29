@@ -389,7 +389,11 @@ impl<'a, 'n> Pre<'a, 'n> {
         if self.files.len() >= FILES {
             return Err(self.report.error(at, 1506, format_args!("too many nested #includes")));
         }
-        let Some(bytes) = (self.input.include)(&name, own) else {
+        let around = self.files.len() - 1;
+        let Some(include) = &mut self.input.include else {
+            return Err(self.report.error(at, 1505, format_args!("No include handler specified, can't perform a #include. Use D3DX APIs or provide your own include handler.")));
+        };
+        let Some(bytes) = include(&name, own, around) else {
             return Err(self.report.error(at, 1507, format_args!("failed to open source file: '{name}'")));
         };
         // An empty file costs something too.

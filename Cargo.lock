@@ -234,6 +234,9 @@ dependencies = [
  "opos-dxcontainer",
  "opos-gputypes",
  "opos-hlsl",
+ "opos-inflate",
+ "opos-shader",
+ "opos-texture",
  "opos-winabi",
 ]
 
@@ -497,6 +500,7 @@ name = "opos-fuzz"
 version = "0.1.0"
 dependencies = [
  "opos-audio",
+ "opos-d3d-compiler",
  "opos-d3d-d3d12",
  "opos-dns",
  "opos-dxbc",

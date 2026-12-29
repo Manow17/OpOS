@@ -14,6 +14,7 @@
 
 mod blocks;
 mod dxbc;
+mod dxblob;
 mod dxil;
 mod edid;
 mod engine;
@@ -46,7 +47,7 @@ fn targets() -> Vec<Box<dyn Target>> {
     v.push(Box::new(msg::Http));
     v.push(Box::new(msg::Zip));
     v.push(Box::new(msg::Inflate));
-    for more in [wav::targets, hid::targets, xbox::targets, hda::targets, edid::targets, shader::targets, blocks::targets, xeisa::targets, xebatch::targets, dxbc::targets, dxil::targets, sm3::targets, hlsl::targets, rootsig::targets] {
+    for more in [wav::targets, hid::targets, xbox::targets, hda::targets, edid::targets, shader::targets, blocks::targets, xeisa::targets, xebatch::targets, dxbc::targets, dxblob::targets, dxil::targets, sm3::targets, hlsl::targets, rootsig::targets] {
         v.extend(more());
     }
     v

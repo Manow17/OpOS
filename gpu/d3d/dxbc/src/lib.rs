@@ -38,6 +38,7 @@ pub use decode::{Error, decode};
 pub use encode::encode;
 pub use ops::{Opcode, Reads};
 pub use program::{Program, parse};
+pub use show::{Line, LineOf};
 pub use token::*;
 
 /// Goes up with every change of what `translate` gives for the same input.

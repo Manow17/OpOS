@@ -309,7 +309,9 @@ impl Parser<'_, '_> {
                 "token"
             }
         };
-        let stop = if what == "token" {
+        let stop = if text.starts_with(|c| c >= '\u{80}') {
+            self.error(at, 3000, format_args!("Illegal character in shader file"))
+        } else if what == "token" {
             self.error(at, 3000, format_args!("syntax error: unexpected token '{text}'"))
         } else {
             self.error(at, 3000, format_args!("syntax error: unexpected {what}"))

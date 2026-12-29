@@ -37,11 +37,14 @@ pub struct Input<'a> {
     pub source: &'a [u8],
     pub name: &'a str,
     pub defines: &'a [(&'a str, &'a str)],
-    pub include: &'a mut dyn FnMut(&str, bool) -> Option<Vec<u8>>, // bool: "..." rather than <...>
+    pub include: Option<&'a mut Include<'a>>,
     pub entry: &'a str,
     pub profile: &'a str,
     pub flags: u32, // D3DCOMPILE_*
 }
+/// Gives a file: its name, whether it stands in "..." rather than <...>, and
+/// how many files the `#include` is in, 0 in the source.
+pub type Include<'a> = dyn FnMut(&str, bool, usize) -> Option<Vec<u8>> + 'a;
 pub struct Output { pub container: Option<Vec<u8>>, pub messages: String } // messages: as fxc writes them
 /// Checked, with every name resolved, every call inline: the front (21)
 /// makes it, the writer of DXBC (22) reads it.
@@ -82,11 +85,14 @@ pub fn table(word: u32) -> (Class, u32) {
     (class, word / 4)
 }
 
-/// The source after the preprocessor, or the messages.
-pub fn preprocess(input: &mut Input) -> Result<Vec<u8>, String> {
+/// The source after the preprocessor, and warnings; or the messages.
+pub fn preprocess(input: &mut Input) -> Result<(Vec<u8>, String), String> {
     let mut names = names::Names::new();
     let mut report = report::Report::new(false);
-    pre::print(input, &mut names, &mut report).map_err(|_| report.text)
+    match pre::print(input, &mut names, &mut report) {
+        Ok(text) => Ok((text, report.text)),
+        Err(_) => Err(report.text),
+    }
 }
 
 /// The shader in the form, and warnings; or the messages with the error.
@@ -107,13 +113,13 @@ pub fn read(input: &mut Input) -> Result<(Unit, String), String> {
 }
 
 pub fn write(unit: &Unit) -> Result<Vec<u8>, String> {
-    write::write(unit)
+    write::write(unit, 0)
 }
 
 pub fn compile(input: &mut Input) -> Output {
     match read(input) {
         Err(messages) => Output { container: None, messages },
-        Ok((unit, messages)) => match write(&unit) {
+        Ok((unit, messages)) => match write::write(&unit, input.flags) {
             Ok(container) => Output { container: Some(container), messages },
             Err(more) => Output { container: None, messages: messages + &more },
         },

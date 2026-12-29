@@ -14,9 +14,9 @@ opos-gputypes = { path = "../../../gpu/types" }
 opos-shader = { path = "../../../gpu/shader" }
 opos-shader-passes = { path = "../../../gpu/shader-passes" }
 opos-dxcontainer = { path = "../../../gpu/d3d/container" }
+opos-dxbc = { path = "../../../gpu/d3d/dxbc" }
 opos-rtl = { path = "../../rtl" }
 
 [dev-dependencies]
-opos-dxbc = { path = "../../../gpu/d3d/dxbc" }
 opos-inflate = { path = "../../../desktop/inflate" }
 opos-texture = { path = "../../../gpu/texture" }

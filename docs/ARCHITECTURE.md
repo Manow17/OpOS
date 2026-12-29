@@ -9639,11 +9639,14 @@ pub struct Input<'a> {
     pub source: &'a [u8],
     pub name: &'a str,
     pub defines: &'a [(&'a str, &'a str)],
-    pub include: &'a mut dyn FnMut(&str, bool) -> Option<Vec<u8>>, // bool: "..." rather than <...>
+    pub include: Option<&'a mut Include<'a>>,
     pub entry: &'a str,
     pub profile: &'a str,
     pub flags: u32, // D3DCOMPILE_*
 }
+/// Gives a file: its name, whether it stands in "..." rather than <...>, and
+/// how many files the `#include` is in, 0 in the source.
+pub type Include<'a> = dyn FnMut(&str, bool, usize) -> Option<Vec<u8>> + 'a;
 pub struct Output { pub container: Option<Vec<u8>>, pub messages: String } // messages: as fxc writes them
 /// Checked, with every name resolved, every call inline: the front (21)
 /// makes it, the writer of DXBC (22) reads it.
@@ -9678,7 +9681,7 @@ impl Unit {
 
 /// The class of a root word of [`Unit::bindings`], and which space.
 pub fn table(word: u32) -> (Class, u32);
-pub fn preprocess(input: &mut Input) -> Result<Vec<u8>, String>;
+pub fn preprocess(input: &mut Input) -> Result<(Vec<u8>, String), String>;
 pub fn read(input: &mut Input) -> Result<(Unit, String), String>;
 pub fn write(unit: &Unit) -> Result<Vec<u8>, String>;
 pub fn compile(input: &mut Input) -> Output;

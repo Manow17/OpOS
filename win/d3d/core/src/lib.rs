@@ -23,6 +23,7 @@ mod own {
 
     #[global_allocator]
     static ALLOC: opos_dllmem::ProcessHeap = opos_dllmem::ProcessHeap;
+    opos_dllmem::no_unwinding!();
 
     /// The DLL entry point.
     #[unsafe(no_mangle)]
