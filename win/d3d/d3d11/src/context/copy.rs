@@ -163,7 +163,8 @@ impl Recorder {
     }
 
     fn copy_bytes(&mut self, state: &mut State, to: &Held<Bytes>, to_bytes: [u32; 2], from: &Held<Bytes>, bytes: [u32; 2]) {
-        let ((_, to_place), (_, from_place)) = (to.now(), from.now());
+        let Ok(to_place) = self.own(state, to) else { return };
+        let (_, from_place) = from.now();
         self.uses(&from_place.hold);
         self.uses(&to_place.hold);
         self.fed(to, &to_place, |rec| {
@@ -259,7 +260,7 @@ impl Recorder {
             // Programs do this before each draw: other memory needs no barrier.
             to.moved(new.place.clone());
         } else {
-            let (_, place) = to.now();
+            let Ok(place) = self.own(state, to) else { return };
             let range = asked.map_or([0, to.desc.ByteWidth], |r| r[0]);
             self.uses(&new.place.hold);
             self.uses(&place.hold);
@@ -337,7 +338,7 @@ impl Recorder {
         let there = at.is_multiple_of(4) && u64::from(at) + 4 <= u64::from(to.desc.ByteWidth);
         let Some(counter) = view.counter.as_ref().filter(|_| there) else { return };
         self.predicated(state);
-        let (_, place) = to.now();
+        let Ok(place) = self.own(state, to) else { return };
         self.uses(&place.hold);
         self.uses(&counter.hold);
         self.fed(to, &place, |rec| {

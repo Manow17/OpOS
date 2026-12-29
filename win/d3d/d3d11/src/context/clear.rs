@@ -48,7 +48,7 @@ impl Recorder {
         let (Some(t), parts) = (texture(&view.resource), view.look.parts()) else { return };
         let stencil = stencil.filter(|_| t.shape.planes == 2);
         // A number that is none is taken for 0.
-        let depth = depth.map(|d| d.max(0.0).min(1.0));
+        let depth = depth.map(|d| if d.is_nan() { 0.0 } else { d.clamp(0.0, 1.0) });
         let Some(picture) = t.now().picture.filter(|_| depth.is_some() || stencil.is_some()) else { return };
         self.predicated(state);
         self.interrupt();

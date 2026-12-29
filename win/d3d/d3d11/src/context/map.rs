@@ -134,7 +134,7 @@ impl Context {
             }
             (D3D11_USAGE_DYNAMIC, Resource::Buffer(b)) => match (work, kind) {
                 (Work::Now(rec), D3D11_MAP_WRITE_DISCARD) => rec.discard(state, b).map(|place| shown(&place)),
-                (Work::Now(rec), D3D11_MAP_WRITE_NO_OVERWRITE) => rec.append(state, b).map(|place| shown(&place)),
+                (Work::Now(rec), D3D11_MAP_WRITE_NO_OVERWRITE) => rec.own(state, b).map(|place| shown(&place)),
                 (Work::Later(stream), D3D11_MAP_WRITE_DISCARD) => stream.discard(b).map(|place| shown(&place)),
                 (Work::Later(stream), D3D11_MAP_WRITE_NO_OVERWRITE) => stream.append(b).map(|place| shown(&place)),
                 _ => Err(E_INVALIDARG),
@@ -186,12 +186,14 @@ impl Context {
 }
 
 impl Recorder {
-    /// The bytes behind what was written before. If a command list has them
-    /// too, it keeps what it wrote.
-    fn append(&mut self, state: &mut State, buffer: &Held<Bytes>) -> Result<Place, i32> {
+    /// A buffer's bytes, to write some of them. Those that a command list
+    /// brought stay as they are, for its next run: the buffer gets others with
+    /// the same contents. As nobody but this decides, the GPU never writes
+    /// into a list's bytes, and the processor may copy them at any time.
+    pub fn own(&mut self, state: &mut State, buffer: &Held<Bytes>) -> Result<Place, i32> {
         let (_, place) = buffer.now();
-        if alloc::sync::Arc::strong_count(&place.hold) == 2 {
-            return Ok(place);
+        if buffer.desc.Usage != D3D11_USAGE_DYNAMIC || alloc::sync::Arc::strong_count(&place.hold) == 2 {
+            return Ok(place); // the buffer has the one, and we the other
         }
         let new = self.device.memory.buffer(place.buffer.size, false).map_err(|e| self.device.error(e))?;
         // SAFETY: two places of that size; dynamic buffers are written by the processor.

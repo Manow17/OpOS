@@ -102,6 +102,9 @@ impl Context {
     }
 
     /// `windows`: the first constant and how many, of each.
+    ///
+    /// # Safety
+    /// The arrays are null or `count` long, and what they name lives.
     pub unsafe fn set_constants(&self, stage: Stage, first: u32, count: u32, buffers: *const Pointer, windows: Option<(*const u32, *const u32)>) {
         if !fits(first, count, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) {
             return;
@@ -157,6 +160,9 @@ impl Context {
         unsafe { Context::give(&self.enter().state().stage(stage).samplers, |s| s, &ID3D11SamplerState::IIDS[0], first, count, out) };
     }
 
+    ///
+    /// # Safety
+    /// The arrays are null or `count` long, and what they name lives.
     pub unsafe fn get_constants(&self, stage: Stage, first: u32, count: u32, out: *mut Pointer, windows: (*mut u32, *mut u32)) {
         let entered = self.enter();
         let slots = &entered.state().stage(stage).constants;
