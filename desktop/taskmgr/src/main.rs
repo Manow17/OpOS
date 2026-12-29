@@ -280,7 +280,7 @@ impl TaskManager {
         if let Some(g) = self.gpu() {
             let [graphics, compute, copy] = [0, 1, 2].map(|i| g.busy[i].last());
             let f = &g.figures;
-            say!("taskmgr: gpu {}: graphics={graphics} compute={compute} copy={copy} memory={} jobs={} resets={}", g.adapter.id, f.memory, f.jobs, f.resets);
+            say!("taskmgr: gpu {}: graphics={graphics} compute={compute} copy={copy} memory={} jobs={} resets={} from={} to={}", g.adapter.id, f.memory, f.jobs, f.resets, self.gpus.since, self.gpus.at);
         }
     }
 
@@ -442,7 +442,7 @@ impl TaskManager {
         self.sort_rows();
         self.sync_list();
         if let Some(p) = self.rows.first() {
-            say!("taskmgr: by {}: first {} gpu={} gpu_memory={}", COLUMNS[i].0, p.name, p.gpu.busy, p.gpu.memory);
+            say!("taskmgr: by {}: first {} gpu={} gpu_memory={} from={} to={}", COLUMNS[i].0, p.name, p.gpu.busy, p.gpu.memory, self.gpus.since, self.gpus.at);
         }
         // SAFETY: a plain call.
         unsafe { InvalidateRect(self.main, &hr, 0) };

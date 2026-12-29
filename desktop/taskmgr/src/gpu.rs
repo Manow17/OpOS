@@ -67,7 +67,9 @@ pub struct Gpus {
     pub all: Vec<Gpu>,
     /// Each process's figures at the sample before, a GPU after the other.
     before: Vec<(u64, Vec<Figures>)>,
-    at: u64,
+    /// When the last sample was, and the one before it (100 ns).
+    pub at: u64,
+    pub since: u64,
 }
 
 impl Gpus {
@@ -78,7 +80,7 @@ impl Gpus {
             let figures = kernel.as_ref().map(|k| k.figures(adapter.id, 0)).unwrap_or(figures::NONE);
             Gpu { adapter, name: String::from_utf16_lossy(&adapter.name[..len]), figures, busy: Default::default(), memory: History::default() }
         });
-        Gpus { all: all.collect(), kernel, before: Vec::new(), at: now() }
+        Gpus { all: all.collect(), kernel, before: Vec::new(), at: now(), since: 0 }
     }
 
     /// The process in Game Mode, if there is one.
@@ -89,8 +91,8 @@ impl Gpus {
     /// A new sample; what each of `processes` does, in their order.
     pub fn sample(&mut self, processes: impl Iterator<Item = u64>, memory_total: u64) -> Vec<Use> {
         let Some(kernel) = &self.kernel else { return processes.map(|_| Use::default()).collect() };
-        let at = now();
-        let time = at.saturating_sub(core::mem::replace(&mut self.at, at));
+        (self.since, self.at) = (self.at, now());
+        let time = self.at.saturating_sub(self.since);
         for gpu in &mut self.all {
             let now = kernel.figures(gpu.adapter.id, 0);
             let shares = gpu.shares(&gpu.figures, &now, time);

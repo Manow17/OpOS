@@ -366,7 +366,7 @@ fn went_on(shown: &[(Duration, u64)], end: Duration, least: u64) -> Result<u64, 
     if pictures < least { Err(format!("{pictures} pictures, not {least}")) } else { Ok(pictures) }
 }
 
-/// How far Task Manager may be from what the engines are kept busy with, in
+/// How far Task Manager may be from what the engines wrote themselves, in
 /// percent of their time.
 const ABOUT: u64 = 12;
 
@@ -387,14 +387,6 @@ fn figures(desk: &mut Desk) -> Result<String, String> {
     }
     desk.qmp.inject("key:ctrl:down key:tab key:ctrl:up")?;
     let [engine, software] = &told[..] else { return Err("two pages".into()) };
-    let mut report = String::from("Task Manager:");
-    for (kind, want) in [("graphics=", LOAD), ("compute=", LOAD / 2), ("copy=", LOAD / 4)] {
-        let is = number(engine, kind)?;
-        if is.abs_diff(want) > ABOUT {
-            return Err(format!("the test engine is busy {want} % of the time, not {kind}{is}"));
-        }
-        report.push_str(&format!(" {kind}{is}%"));
-    }
     if number(engine, "jobs=")? == 0 || number(software, "memory=")? < 1 << 20 {
         return Err(format!("no figures: {} and {}", engine.trim(), software.trim()));
     }
@@ -406,13 +398,27 @@ fn figures(desk: &mut Desk) -> Result<String, String> {
     desk.qmp.inject("btn:left:down")?;
     desk.qmp.inject("btn:left:up")?;
     let first = desk.says("taskmgr: by GPU: first ")?;
-    if !first.contains("gpudesk.exe") || number(&first, "gpu=")?.abs_diff(LOAD) > ABOUT || number(&first, "gpu_memory=")? == 0 {
+    if !first.contains("gpudesk.exe") || number(&first, "gpu_memory=")? == 0 {
         return Err(format!("the process with the engine is not told: {}", first.trim()));
     }
     desk.says("gpudesk: did load")?;
+    // Held against the same time as the engine wrote it: how long a job takes
+    // is the PC's affair, and it is no less than what was asked for.
+    let mut report = String::from("Task Manager:");
+    for (line, kinds) in [(engine, &[("graphics=", "graphics="), ("compute=", "compute="), ("copy=", "copy=")][..]), (&first, &[("gpu=", "graphics=")][..])] {
+        desk.s.send_serial(&format!("busy {} {}\n", number(line, "from=")?, number(line, "to=")?))?;
+        let wrote = desk.says("gpudesk: engine ")?;
+        for (kind, its) in kinds {
+            let (is, was) = (number(line, kind)?, number(&wrote, its)?);
+            if is == 0 || is.abs_diff(was) > ABOUT {
+                return Err(format!("the test engine was busy {was} % of the time, not {kind}{is}"));
+            }
+            report.push_str(&format!(" {kind}{is}% ({was}%)"));
+        }
+    }
     desk.order("close particles")?;
     desk.order("ended particles")?;
-    Ok(format!("{report} of a test engine that is kept busy {LOAD}, {} and {}% of the time", LOAD / 2, LOAD / 4))
+    Ok(format!("{report} of a test engine that is given work for {LOAD}, {} and {}% of the time (in brackets: by the times it wrote)", LOAD / 2, LOAD / 4))
 }
 
 /// The number after `key` in a line.

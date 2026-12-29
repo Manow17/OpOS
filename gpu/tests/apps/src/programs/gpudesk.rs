@@ -11,6 +11,8 @@
 //! * `churn <seconds>`: opens, moves, minimizes, restores and closes windows,
 //!   so that the desktop animates all the time;
 //! * `load <percent> <seconds>`: keeps the test engine (`opos.fakes`) busy;
+//! * `busy <from> <to>`: how busy it was in that part of the last load, by the
+//!   times it wrote itself (QueryPerformanceCounter's, in 100 ns);
 //! * `end`: ends the desktop.
 //!
 //! Each is answered with `gpudesk: did <order>`, or `gpudesk: FAILED: ...`.
@@ -37,6 +39,7 @@ unsafe extern "system" {
     fn WaitForSingleObject(h: usize, ms: u32) -> u32;
     fn GetExitCodeProcess(h: usize, code: *mut u32) -> i32;
     fn GetStdHandle(which: u32) -> usize;
+    fn QueryPerformanceFrequency(f: *mut u64) -> i32;
     fn ReadFile(h: usize, buf: *mut u8, len: u32, read: *mut u32, overlapped: usize) -> i32;
 }
 
@@ -64,6 +67,8 @@ const ANIMATED_MS: u32 = 400;
 const VISITORS: [(&str, &str); 2] = [("notepad", "Notepad"), ("calc", "OpOS Calculator")];
 
 type Done = Result<(), String>;
+/// When a turn's jobs began and ended, by QUEUE_* (QueryPerformanceCounter).
+type Turn = [[u64; 2]; 3];
 
 #[unsafe(no_mangle)]
 pub extern "system" fn start() -> ! {
@@ -77,6 +82,7 @@ pub extern "system" fn start() -> ! {
 fn desktop() -> Done {
     let mut started = alloc::vec![(String::from("opcomp"), spawn("opcomp desktop checks")?)];
     window("OpShell")?;
+    let mut turns = Vec::new();
     log(format_args!("gpudesk: ready"));
     loop {
         let order = line();
@@ -98,8 +104,9 @@ fn desktop() -> Done {
             "churn" => churn(number(rest)? as u64)?,
             "load" => {
                 let [percent, seconds] = two(rest)?;
-                load(percent as u64, seconds as u64)?;
+                turns = load(percent as u64, seconds as u64)?;
             }
+            "busy" => busy(&turns, two(rest)?.map(|t| t as u64)),
             "end" => {
                 spawn("opshell exit")?;
                 ended(&mut started, "opcomp")?;
@@ -219,9 +226,14 @@ fn churn(seconds: u64) -> Done {
 
 /// Has the test engine's graphics work for `percent` of the time, its
 /// compute half as much and its copies a quarter.
-fn load(percent: u64, seconds: u64) -> Done {
+fn load(percent: u64, seconds: u64) -> Result<Vec<Turn>, String> {
     const TURN_US: u64 = 50_000;
+    /// Its commands: work that long, write the time.
     const SPIN: u64 = 6;
+    const NOW: u64 = 8;
+    const COMMANDS: u64 = 3 * 32;
+    /// Where a turn's times go, behind the commands.
+    const TIMES: u64 = 0x800;
     const AT: u64 = 0x10_0000;
     const PAGE: u64 = 4096;
     let said = |e| alloc::format!("the test engine: {e:?}");
@@ -231,12 +243,15 @@ fn load(percent: u64, seconds: u64) -> Done {
     let memory = gpu.memory(PAGE, 0).map_err(said)?;
     let mut queues = Vec::new();
     for (i, kind) in kinds.into_iter().enumerate() {
-        // SAFETY: a command of four words, in memory of a page.
-        unsafe { memory.cpu.add(32 * i).cast::<[u64; 4]>().write([SPIN, (TURN_US * percent / 100) >> i, 0, 0]) };
+        let time = AT + TIMES + 16 * i as u64;
+        let commands = [[NOW, time, 0, 0], [SPIN, (TURN_US * percent / 100) >> i, 0, 0], [NOW, time + 8, 0, 0]];
+        // SAFETY: commands of four words, in memory of a page.
+        unsafe { memory.cpu.add(COMMANDS as usize * i).cast::<[[u64; 4]; 3]>().write(commands) };
         queues.push(gpu.queue(kind).map_err(said)?);
     }
-    gpu.bind(&memory, AT, 0).map_err(said)?;
-    let fence = gpu.fence(0).map_err(said)?;
+    gpu.bind(&memory, AT, opos_winabi::gpu::BIND_WRITE).map_err(said)?;
+    let fences = [gpu.fence(0), gpu.fence(0), gpu.fence(0)];
+    let mut turns = Vec::new();
     let start = ms();
     for turn in 1.. {
         let now = ms() - start;
@@ -245,12 +260,25 @@ fn load(percent: u64, seconds: u64) -> Done {
         }
         // One at a time, each when its turn has come.
         sleep((turn * TURN_US / 1000).saturating_sub(now) as u32);
+        let mut ends = Vec::new();
         for (i, queue) in queues.iter().enumerate() {
-            let point = Point { fence, value: turn };
-            let signal: &[Point] = if i == 0 { &[point] } else { &[] };
-            gpu.submit(*queue, AT + 32 * i as u64, 32, &[], signal).map_err(said)?;
+            let end = Point { fence: fences[i].map_err(said)?, value: turn };
+            gpu.submit(*queue, AT + COMMANDS * i as u64, COMMANDS, &[], &[end]).map_err(said)?;
+            ends.push(end);
         }
-        gpu.wait(&[Point { fence, value: turn }], true, -1).map_err(said)?;
+        gpu.wait(&ends, true, -1).map_err(said)?;
+        // SAFETY: in the page; the engine wrote it, and is done with it.
+        turns.push(unsafe { memory.cpu.add(TIMES as usize).cast::<Turn>().read_volatile() });
     }
-    Ok(())
+    Ok(turns)
+}
+
+/// Tells how busy the engine was between two times.
+fn busy(turns: &[Turn], [from, to]: [u64; 2]) {
+    let mut f = 0;
+    // SAFETY: a valid out pointer.
+    unsafe { QueryPerformanceFrequency(&mut f) };
+    let at = |t: u64| ((u128::from(t) * 10_000_000 / u128::from(f.max(1))) as u64).clamp(from, to);
+    let [graphics, compute, copy] = [0, 1, 2].map(|i| turns.iter().map(|t| at(t[i][1]) - at(t[i][0])).sum::<u64>() * 100 / (to - from).max(1));
+    log(format_args!("gpudesk: engine graphics={graphics} compute={compute} copy={copy}"));
 }
