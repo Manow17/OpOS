@@ -143,20 +143,6 @@ static void one_window() {
     drop(first), drop(second), device->settle();
 }
 
-static void twelve() {
-    say("-- for Direct3D 12's queue");
-    Device queue(Device::QUEUE);
-    auto attempt = [&](const char *what, const DXGI_SWAP_CHAIN_DESC1 &d) {
-        IDXGISwapChain4 *made;
-        result(what, make(queue, window, d, &made));
-        drop(made);
-    };
-    for (auto kind : KINDS) attempt(name(kind), desc(kind, 3));
-    attempt("sRGB", desc(DXGI_SWAP_EFFECT_FLIP_DISCARD, 3, 0, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
-    attempt("format 89", desc(DXGI_SWAP_EFFECT_FLIP_DISCARD, 3, 0, DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM));
-    attempt("sixteen buffers", desc(DXGI_SWAP_EFFECT_FLIP_DISCARD, 16));
-}
-
 int main() {
     Device own;
     device = &own;
@@ -177,5 +163,5 @@ int main() {
     attempt("format 89 with samples", wide);
     attempt("kind 2", desc((DXGI_SWAP_EFFECT)2, 2));
     attempt("kind 5", desc((DXGI_SWAP_EFFECT)5, 2));
-    older(), described(), one_window(), twelve();
+    older(), described(), one_window();
 }

@@ -36,10 +36,11 @@ static void pace(Device &device, DXGI_SWAP_EFFECT kind) {
         refused = code == DXGI_ERROR_WAS_STILL_DRAWING;
     }
     QueryPerformanceCounter(&from);
-    for (int i = 0; i < 30 && SUCCEEDED(code = S->Present(1, 0)); i++) {}
+    for (int i = 0; i < (flips(kind) ? 30 : 60) && SUCCEEDED(code = S->Present(1, 0)); i++) {}
     QueryPerformanceCounter(&to);
-    // Thirty frames, less those that may still be on their way. Screens go
-    // from 60 to 240 times a second.
+    // Thirty frames, less those that may still be on their way: Windows waits
+    // at every present of a flip, and at every second one of the older kinds.
+    // Screens go from 60 to 240 times a second.
     const double ms = 1000.0 * (to.QuadPart - from.QuadPart) / frequency.QuadPart;
     say("%s: refuses to wait %u, then %08lx, waited for the screen: %d", name(kind), refused, (unsigned long)code, ms > 90);
     drop(S), device.settle();

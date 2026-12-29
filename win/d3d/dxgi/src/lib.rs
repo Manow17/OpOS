@@ -50,4 +50,4 @@ pub use device::{IDrawsSource, Settings, Source, adapter, default_adapter};
 pub use draws::{BackBuffer, ChainDesc, Draws, Model, Presents, chain};
 pub use functions::*;
 #[cfg(any(test, feature = "host"))]
-pub use testing::{ITestDevice, OposTestDevice};
+pub use testing::OposTestQueue;

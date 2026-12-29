@@ -22,7 +22,7 @@ static void statistics(IDXGISwapChain4 *S) {
 
 static void eleven() {
     say("-- Direct3D 11");
-    Device device(Device::REAL);
+    Device device;
     for (auto kind : KINDS) {
         const UINT buffers = flips(kind) ? 3 : 2;
         auto S = chain(device, window, desc(kind, buffers));
