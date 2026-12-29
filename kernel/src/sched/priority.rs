@@ -19,7 +19,8 @@
 //! Lock order: `KEY`, then a run queue. Neither is held to switch threads.
 
 use super::mutex::RawMutex;
-use super::{CpuSched, State, Thread, enqueue_moved, percpu, refresh_current};
+use super::thread::NOWHERE;
+use super::{CpuSched, State, Thread, enqueue_moved, passes_over, percpu, refresh_current};
 use crate::arch::{apic, cpu, vectors};
 use crate::percpu::PerCpu;
 use crate::sync::{RacyCell, SpinLock};
@@ -55,6 +56,8 @@ const BOOST_US: u64 = 2 * super::QUANTUM_US;
 /// hardly runs would keep it for seconds. (Not at once: one that sleeps
 /// between its work would get next to nothing.)
 const BOOST_LASTS_US: u64 = 10 * super::QUANTUM_US;
+/// `Thread::boost_until` of one that did not run since its boost.
+const NOT_RUN: u64 = 0;
 /// How many threads one look at the run queues may boost.
 const BOOSTS_PER_SCAN: usize = 16;
 
@@ -130,13 +133,14 @@ pub(super) struct Inputs {
     ended: bool,
     /// The mutexes it holds that others wait for.
     held: Vec<*const RawMutex>,
-    /// The mutex it waits for.
+    /// The mutex it waits for, and since when (TSC).
     waits_for: *const RawMutex,
+    waits_since: u64,
 }
 
 impl Inputs {
     pub(super) fn new(base: u8) -> RacyCell<Self> {
-        RacyCell::new(Self { base, multimedia: 0, ended: false, held: Vec::new(), waits_for: null() })
+        RacyCell::new(Self { base, multimedia: 0, ended: false, held: Vec::new(), waits_for: null(), waits_since: 0 })
     }
 }
 
@@ -279,6 +283,14 @@ fn update(key: &mut Key, t: &Thread) {
 fn apply(t: &Thread, priority: u8) {
     t.priority.store(priority, Ordering::SeqCst);
     // Queued: into the level it belongs to now, on the CPU that suits it.
+    if !queue_again(t, false) {
+        tell_cpu(t);
+    }
+}
+
+/// Queues `t` again if it is queued, `elsewhere` on another CPU if there is
+/// one. False if it is not.
+fn queue_again(t: &Thread, elsewhere: bool) -> bool {
     while let Some(cpu) = percpu::get(t.queued_on.load(Ordering::SeqCst)) {
         let mut rq = cpu.sched.rq.lock();
         // Else it was taken from there meanwhile: look again.
@@ -286,11 +298,11 @@ fn apply(t: &Thread, priority: u8) {
             let moved = rq.remove(t);
             cpu.sched.publish(&rq);
             drop(rq);
-            enqueue_moved(moved);
-            return;
+            enqueue_moved(moved, if elsewhere { cpu.index } else { NOWHERE });
+            return true;
         }
     }
-    tell_cpu(t);
+    false
 }
 
 /// Has the CPU that runs `t`, if one does, look at its priority again.
@@ -314,11 +326,22 @@ fn tell_cpu(t: &Thread) {
 
 /// `t` waits for `m`: its holder runs at least at `t`'s priority from now.
 pub(super) fn wait_for(key: &mut Key, t: &Thread, m: &RawMutex) {
-    t.inputs(key).waits_for = m;
+    let i = t.inputs(key);
+    // (Woken and too late it goes on waiting.)
+    if i.waits_for.is_null() {
+        i.waits_since = cpu::rdtsc();
+    }
+    i.waits_for = m;
     // SAFETY: as in `update`.
     if let Some(owner) = unsafe { m.owner().as_ref() } {
         update(key, owner);
     }
+}
+
+/// For how long (TSC) `t` has been waiting for a mutex.
+pub(super) fn waited(key: &mut Key, t: &Thread) -> u64 {
+    let i = t.inputs(key);
+    if i.waits_for.is_null() { 0 } else { cpu::rdtsc().saturating_sub(i.waits_since) }
 }
 
 /// `t` now holds `m`; `contended`: others wait for it.
@@ -345,34 +368,50 @@ pub(super) fn let_go(key: &mut Key, t: &Thread, m: &RawMutex) {
 
 /// Boosts threads that have been ready for [`STARVED_MS`] without running,
 /// so that one that holds something others need gets on, whatever hogs run
-/// above it.
+/// above it. Those no boost can lift go to another CPU if theirs does not
+/// come to them. So long may a thread wait for a mutex too: those with more
+/// priority get it first, time and again.
 fn boost_starved() {
     let limit = time::us_to_ticks(STARVED_MS * 1000);
     let mut starved: Vec<Arc<Thread>> = Vec::with_capacity(BOOSTS_PER_SCAN);
+    let mut stuck: Vec<Arc<Thread>> = Vec::with_capacity(BOOSTS_PER_SCAN);
     for cpu in percpu::online().filter(|c| c.sched.ready_count() != 0) {
         let now = cpu::rdtsc();
         let rq = cpu.sched.rq.lock();
-        let waiting = rq.below(BOOST_PRIORITY).filter(|t| now.saturating_sub(t.ready_since.load(Ordering::Relaxed)) >= limit);
-        starved.extend(waiting.take(BOOSTS_PER_SCAN - starved.len()).cloned());
+        let waited = |t: &&Arc<Thread>| now.saturating_sub(t.ready_since.load(Ordering::Relaxed)) >= limit;
+        starved.extend(rq.below(BOOST_PRIORITY).filter(waited).take(BOOSTS_PER_SCAN - starved.len()).cloned());
+        let above = rq.unpinned_from(BOOST_PRIORITY).filter(waited).filter(|t| passes_over(cpu, t.priority(), now));
+        stuck.extend(above.take(BOOSTS_PER_SCAN - stuck.len()).cloned());
     }
+    let shut_out = |t: &&Arc<Thread>| t.priority() < BOOST_PRIORITY && waited(&mut KEY.lock(), t) >= limit;
+    super::threads().iter().filter(shut_out).take(BOOSTS_PER_SCAN).for_each(|t| boost(t, BOOST_US));
     starved.iter().for_each(|t| boost(t, BOOST_US));
+    stuck.iter().for_each(|t| move_on(t));
 }
 
-/// Lifts `t` above every program until it has run for `us`, or sleeps after
-/// [`BOOST_LASTS_US`].
+/// Lifts `t` above every program until it has run for `us`, or sleeps
+/// [`BOOST_LASTS_US`] after it first ran.
 fn boost(t: &Thread, us: u64) {
     let mut key = KEY.lock();
     // It may have run since it was chosen; then it did not need the boost.
     t.boost_end.store(t.run_time() + time::us_to_ticks(us), Ordering::Relaxed);
-    t.boost_until.store(cpu::rdtsc() + time::us_to_ticks(BOOST_LASTS_US), Ordering::Relaxed);
+    // (Many are boosted at once: it may wait for its turn longer than that.)
+    t.boost_until.store(NOT_RUN, Ordering::Relaxed);
     set_flag(t, BOOSTED, true);
     update(&mut key, t);
     tell_cpu(t);
 }
 
+/// Has another CPU run `t`, if it still waits.
+fn move_on(t: &Thread) {
+    let _key = KEY.lock();
+    queue_again(t, true);
+}
+
 /// Boosts the threads [`Favour`](super::Favour) holds back that have been
 /// ready for `limit_us` without running, for one time slice each: the `most`
-/// that wait longest. How many it were.
+/// that wait longest. One that has its boost already, on a CPU that does not
+/// come to it, goes to another. How many it were.
 pub(super) fn boost_held_back(limit_us: u64, most: usize) -> usize {
     let limit = time::us_to_ticks(limit_us);
     let mut late: Vec<(u64, Arc<Thread>)> = Vec::with_capacity(most);
@@ -382,7 +421,8 @@ pub(super) fn boost_held_back(limit_us: u64, most: usize) -> usize {
         let mut kept: Vec<(u64, Arc<Thread>)> = Vec::with_capacity(most);
         {
             let rq = cpu.sched.rq.lock();
-            for t in rq.below(BOOST_PRIORITY).filter(|t| t.has(LIGHT | LOWERED)) {
+            let stuck = rq.unpinned_from(BOOST_PRIORITY).filter(|t| t.has(BOOSTED) && passes_over(cpu, t.priority(), now));
+            for t in rq.below(BOOST_PRIORITY).chain(stuck).filter(|t| t.has(LIGHT | LOWERED)) {
                 let since = t.ready_since.load(Ordering::Relaxed);
                 let at = here.partition_point(|l| l.0 <= since);
                 if now.saturating_sub(since) >= limit && at < most {
@@ -397,7 +437,9 @@ pub(super) fn boost_held_back(limit_us: u64, most: usize) -> usize {
     // (Dropped here, with no lock held: any may be a thread's last reference.)
     late.sort_unstable_by_key(|l| l.0);
     late.truncate(most);
-    late.iter().for_each(|(_, t)| boost(t, super::QUANTUM_US));
+    for (_, t) in &late {
+        if t.has(BOOSTED) { move_on(t) } else { boost(t, super::QUANTUM_US) }
+    }
     late.len()
 }
 
@@ -555,6 +597,9 @@ pub(super) fn expire(cpu: &PerCpu, cur: &Arc<Thread>) {
     let now = cpu::rdtsc();
     if cur.has(BOOSTED) {
         let mut key = KEY.lock();
+        if cur.boost_until.load(Ordering::Relaxed) == NOT_RUN {
+            cur.boost_until.store(cur.slice_start.load(Ordering::Relaxed) + time::us_to_ticks(BOOST_LASTS_US), Ordering::Relaxed);
+        }
         let sleeps = cur.state() != State::Running && cur.inputs(&mut key).waits_for.is_null();
         // (Who waits for a mutex lends the boost to its holder.)
         if boost_deadline(cur) <= now || sleeps && cur.boost_until.load(Ordering::Relaxed) <= now {

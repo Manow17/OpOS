@@ -36,6 +36,7 @@ pub const TESTS: Tests = &[
     ("favour_boosts_end", boosts_end),
     ("favour_boosts_are_lent", boosts_are_lent),
     ("favour_starves_nobody", starves_nobody),
+    ("favour_gets_past_a_busy_processor", gets_past_a_busy_processor),
     ("favour_random_loads", random_loads),
     ("gamemode_which_program", which_program),
     ("gamemode_who_is_what", who_is_what),
@@ -134,7 +135,9 @@ fn sorts_threads() -> TestResult {
         runs_at(&game, 8, 0, "the game")?;
         for _ in 0..10 {
             looks(&mut favour, 1, by_name);
-            check!(music.standing() == Standing::Own && music.priority() >= 8, "a multimedia thread is {:?} at {}", music.standing(), music.priority());
+            // (Its share of a period may be used up: that is no part of this.)
+            let spent = || sched::listed(&music) != 0;
+            check!(music.standing() == Standing::Own && (spent() || music.priority() >= 8 || spent()), "a multimedia thread is {:?} at {}", music.standing(), music.priority());
         }
         // Calmed down it is light again, whatever runs over it.
         calm.store(1, SeqCst);
@@ -220,12 +223,21 @@ fn judges_by_need() -> TestResult {
         for _ in 0..2 * percpu::online().count() {
             crew.add("game", 15, None, |run| run.spin());
         }
-        let mut stood = 0;
-        for _ in 0..12 {
+        // Held back it is only for what it used: where the host lets a
+        // processor stand still, the thread on it uses far more than it works.
+        check!((0..40).any(|_| { looks(&mut favour, 1, by_name); feeds.standing() == Standing::Sounds }), "the sound's thread is {:?} beside the game", feeds.standing());
+        // (The first look judges the time before `last`.)
+        let mut excused = true;
+        let mut last = (cpu::rdtsc(), feeds.run_time());
+        for i in 0..13 {
             looks(&mut favour, 1, by_name);
-            stood += usize::from(feeds.standing() == Standing::Sounds);
+            let now = (cpu::rdtsc(), feeds.run_time());
+            let used = (now.1 - last.1) * 100 / (now.0 - last.0);
+            let stands = feeds.standing() == Standing::Sounds;
+            check!(stands || excused, "the sound's thread is {:?} in look {i}: {}", feeds.standing(), sched::whereabouts(&feeds));
+            excused = used >= 20 || excused && !stands;
+            last = now;
         }
-        check!(stood >= 10, "the sound's thread was held back in {} of 12 looks", 12 - stood);
         calm.store(1, SeqCst);
         check!(looks_until(&mut favour, || turns.standing() == Standing::Light), "a thread that calmed down is {:?} beside a greedy game", turns.standing());
         let mut held = 0;
@@ -374,50 +386,73 @@ fn boosts_are_lent() -> TestResult {
 /// each thread in the background still runs, soon and again and again, and
 /// the game has nearly everything.
 fn starves_nobody() -> TestResult {
+    from_above(|| behind_a_game(false))
+}
+
+/// So it is while a more important thread never gives up one of the
+/// processors: who waits there with a boost has to go to another.
+fn gets_past_a_busy_processor() -> TestResult {
+    from_above(|| behind_a_game(true))
+}
+
+fn behind_a_game(busy: bool) -> TestResult {
     const BACK: usize = 24;
-    from_above(|| {
-        let cpus = percpu::online().count();
-        let mut crew = Crew::new(60_000);
-        for _ in 0..2 * cpus {
-            crew.add("game", 15, None, |run| run.spin());
-        }
-        let gaps: Arc<[AtomicU64; BACK]> = Arc::new([const { AtomicU64::new(0) }; BACK]);
-        let back: Vec<_> = (0..BACK)
-            .map(|i| {
-                let gaps = gaps.clone();
-                crew.add("back", [1, 4, 6, 8, 10, 14][i % 6], None, move |run| {
-                    let mut last = cpu::rdtsc();
-                    while run.going() {
-                        let now = cpu::rdtsc();
-                        gaps[i].fetch_max(now - last, SeqCst);
-                        last = now;
+    let mut crew = Crew::new(60_000);
+    for _ in 0..2 * percpu::online().count() {
+        crew.add("game", 15, None, |run| run.spin());
+    }
+    let cpus = percpu::online().count() - usize::from(busy);
+    if cpus == 0 {
+        return crew.finish();
+    }
+    let gaps: Arc<[AtomicU64; BACK]> = Arc::new([const { AtomicU64::new(0) }; BACK]);
+    // What they work, as they see it themselves: a processor that the host
+    // lets stand still is nobody's, but its clock goes on.
+    let work = Arc::new(AtomicU64::new(0));
+    let back: Vec<_> = (0..BACK)
+        .map(|i| {
+            let (gaps, work) = (gaps.clone(), work.clone());
+            crew.add("back", [1, 4, 6, 8, 10, 14][i % 6], None, move |run| {
+                let mut last = cpu::rdtsc();
+                while run.going() {
+                    let now = cpu::rdtsc();
+                    gaps[i].fetch_max(now - last, SeqCst);
+                    if now - last < ms(1) {
+                        work.fetch_add(now - last, SeqCst);
                     }
-                })
+                    last = now;
+                }
             })
-            .collect();
-        let mut favour = Favour::new();
-        looks(&mut favour, 5, by_name);
-        gaps.iter().for_each(|g| g.store(0, SeqCst));
-        let before: Vec<u64> = back.iter().map(|t| t.run_time()).collect();
-        let start = cpu::rdtsc();
-        let interval = looks(&mut favour, 40, by_name);
-        let took = cpu::rdtsc() - start;
-        let ran: Vec<u64> = back.iter().zip(&before).map(|(t, b)| t.run_time() - b).collect();
-        drop(favour);
-        crew.finish()?;
-        // As `favour` says, with three looks' grace; an interval the host
-        // made longer counts as it was.
-        let slices = 3 * cpus;
-        let bound = interval * (4 + BACK.div_ceil(slices) as u64);
-        let to_ms = |t: u64| t / ms(1);
-        for (i, (g, r)) in gaps.iter().zip(&ran).enumerate() {
-            check!(*r > 0, "thread {i} in the background never ran in {} ms", to_ms(took));
-            check!(g.load(SeqCst) <= bound, "thread {i} in the background waited {} ms; {} ms are the most", to_ms(g.load(SeqCst)), to_ms(bound));
-        }
-        let share = ran.iter().sum::<u64>() * 100 / (took * cpus as u64);
-        check!(share <= 20, "the background had {share} % of the processors");
-        Ok(())
-    })
+        })
+        .collect();
+    if busy {
+        crew.add("above", 16, Some(last_cpu()), |run| run.spin());
+    }
+    let mut favour = Favour::new();
+    looks(&mut favour, 5, by_name);
+    gaps.iter().for_each(|g| g.store(0, SeqCst));
+    let before: Vec<u64> = back.iter().map(|t| t.run_time()).collect();
+    work.store(0, SeqCst);
+    let start = cpu::rdtsc();
+    let interval = looks(&mut favour, 40, by_name);
+    let (took, worked) = (cpu::rdtsc() - start, work.load(SeqCst));
+    let ran: Vec<u64> = back.iter().zip(&before).map(|(t, b)| t.run_time() - b).collect();
+    let places: Vec<String> = back.iter().map(|t| sched::whereabouts(t)).collect();
+    drop(favour);
+    crew.finish()?;
+    // As `favour` says, with three looks' grace; an interval the host
+    // made longer counts as it was.
+    let slices = 3 * cpus;
+    let bound = interval * (4 + BACK.div_ceil(slices) as u64);
+    let to_ms = |t: u64| t / ms(1);
+    for (i, (g, r)) in gaps.iter().zip(&ran).enumerate() {
+        check!(*r > 0, "thread {i} in the background never ran in {} ms: {}", to_ms(took), places[i]);
+        check!(g.load(SeqCst) <= bound, "thread {i} in the background waited {} ms; {} ms are the most", to_ms(g.load(SeqCst)), to_ms(bound));
+    }
+    // A tenth is theirs, and what each time slice is longer than it should be.
+    let share = worked * 100 / (took * percpu::online().count() as u64);
+    check!(share <= 15, "the background had {share} % of the processors");
+    Ok(())
 }
 
 /// Threads that come and go, spin, sleep and share mutexes, with roles,
@@ -486,7 +521,7 @@ fn random_load(seed: u64) -> TestResult {
     }
     for (i, (turn, was)) in turns.iter().zip(after).enumerate() {
         // Up to the balancer's boost: hogs of a higher priority are its own.
-        check!(eventually(15_000, || turn.load(SeqCst) > was), "thread {i} does not go on (at {})", threads[i].priority());
+        check!(eventually(15_000, || turn.load(SeqCst) > was), "thread {i} does not go on: {}", sched::whereabouts(&threads[i]));
     }
     crew.finish()
 }

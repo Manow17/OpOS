@@ -34,6 +34,9 @@ pub const TESTS: Tests = &[
     ("priority_changes_take_effect", priority_changes_take_effect),
     ("priority_changes_stress", priority_changes_stress),
     ("starved_threads_are_boosted", starved_threads_are_boosted),
+    ("starved_threads_change_processors", starved_threads_change_processors),
+    ("starved_threads_get_a_mutex", starved_threads_get_a_mutex),
+    ("mutex_is_handed_over", mutex_is_handed_over),
     ("multimedia_share_is_limited", multimedia_share_is_limited),
     ("multimedia_share_with_late_interrupts", multimedia_share_with_late_interrupts),
     ("multimedia_threads_leave_the_list", multimedia_threads_leave_the_list),
@@ -732,6 +735,101 @@ fn starved_threads_are_boosted() -> TestResult {
             sched::sleep_until(start + ms(sched::STARVED_MS + 1_500));
             check!(t.run_time() == 0 && t.priority() == 15, "a thread at 15 ran for {} us behind one at 20", time::ticks_to_us(t.run_time()));
         }
+        crew.finish()
+    })
+}
+
+/// No boost lifts a thread at 15. Behind one at 20 that never gives up its
+/// processor it gets on all the same if others run threads at 15.
+fn starved_threads_change_processors() -> TestResult {
+    from_above(|| {
+        let cpus = percpu::online().count();
+        if cpus < 2 {
+            return Ok(());
+        }
+        let mut crew = Crew::new(20_000);
+        let equals: Vec<_> = (0..3 * cpus).map(|_| crew.hog(15, None)).collect();
+        for t in &equals {
+            check!(soon(|| t.run_time() != 0), "a thread at 15 among equals never ran: {}", sched::whereabouts(t));
+        }
+        let hog = crew.hog(20, Some(last_cpu()));
+        gets_to(&hog, State::Running)?;
+        let before: Vec<u64> = equals.iter().map(|t| t.run_time()).collect();
+        let latest = sched::STARVED_MS + 2_500;
+        for (i, (t, b)) in equals.iter().zip(before).enumerate() {
+            check!(eventually(latest, || t.run_time() > b + ms(1)), "thread {i} at 15 did not run in {latest} ms: {}", sched::whereabouts(t));
+        }
+        crew.finish()
+    })
+}
+
+/// A mutex that threads at 8 hand to each other all the time: one at 1 gets
+/// it all the same, again and again.
+fn starved_threads_get_a_mutex() -> TestResult {
+    from_above(|| {
+        let mut crew = Crew::new(30_000);
+        let m = Arc::new(Mutex::new(()));
+        for _ in 0..3 {
+            let m = m.clone();
+            crew.add("holder", 8, None, move |run| {
+                while run.going() {
+                    let guard = m.lock();
+                    let end = cpu::rdtsc() + ms(2);
+                    while cpu::rdtsc() < end {
+                        core::hint::spin_loop();
+                    }
+                    drop(guard);
+                }
+            });
+        }
+        let turns = Arc::new(AtomicUsize::new(0));
+        let n = turns.clone();
+        let low = crew.add("low", 1, None, move |run| {
+            while run.going() {
+                drop(m.lock());
+                n.fetch_add(1, SeqCst);
+            }
+        });
+        let latest = sched::STARVED_MS + 2_500;
+        for turn in 0..3 {
+            let had = turns.load(SeqCst);
+            check!(eventually(latest, || turns.load(SeqCst) > had), "turn {turn}: a thread at 1 got no mutex in {latest} ms: {}", sched::whereabouts(&low));
+        }
+        crew.finish()
+    })
+}
+
+/// One that lets go of a mutex and asks for it again at once has it before
+/// whoever it woke runs: who waited long gets it from its hands.
+fn mutex_is_handed_over() -> TestResult {
+    from_above(|| {
+        if percpu::online().count() < 2 {
+            return Ok(());
+        }
+        let mut crew = Crew::new(30_000);
+        let m = Arc::new(Mutex::new(()));
+        let again = m.clone();
+        crew.add("again", 1, None, move |run| {
+            while run.going() {
+                let guard = again.lock();
+                let end = cpu::rdtsc() + ms(1);
+                while cpu::rdtsc() < end {
+                    core::hint::spin_loop();
+                }
+                drop(guard);
+            }
+        });
+        let turns = Arc::new(AtomicUsize::new(0));
+        let n = turns.clone();
+        let waits = crew.add("waits", 8, None, move |run| {
+            while run.going() {
+                drop(m.lock());
+                n.fetch_add(1, SeqCst);
+                sched::sleep_ms(1);
+            }
+        });
+        // (Some 15 ms each; half a second each if it only happens to be first.)
+        check!(eventually(4_000, || turns.load(SeqCst) >= 20), "it had the mutex {} times in 4 s: {}", turns.load(SeqCst), sched::whereabouts(&waits));
         crew.finish()
     })
 }

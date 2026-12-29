@@ -57,6 +57,11 @@ impl RunQueue {
         self.levels[..usize::from(p)].iter().flatten()
     }
 
+    /// Those of priority `p` and above that are not pinned to a CPU.
+    pub fn unpinned_from(&self, p: u8) -> impl Iterator<Item = &Arc<Thread>> {
+        self.levels[usize::from(p)..].iter().flatten().filter(|t| t.affinity.is_none())
+    }
+
     /// Removes the highest-priority thread that is not pinned to a CPU,
     /// has at least priority `min` and satisfies `ok`.
     pub fn take_unpinned(&mut self, min: u8, ok: impl Fn(&Thread) -> bool) -> Option<Arc<Thread>> {
