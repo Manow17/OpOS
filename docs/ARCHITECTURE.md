@@ -8258,6 +8258,9 @@ pub trait Crew: Send + Sync {
 }
 ```
 
+A process has one crew for all its devices, `opos_crew::shared`. Who finds its
+helpers at work does not wait: it begins alone, and they come once they are free.
+
 #### Interface L: the graphics layer (`gpu/layer`, `opos-gpu`; piece 4, used by 13, 25 and Phase 9)
 
 ```rust
@@ -8577,6 +8580,7 @@ pub fn facts(shader: &Shader) -> Facts;
 pub fn layout(desc: &TextureDesc) -> Result<Layout, Error>; // linear: mips one after another, rows of 64 bytes
 pub fn load(format: Format, texel: &[u8]) -> [u32; 4]; // f32 bits, or integers
 pub fn store(format: Format, value: [u32; 4], texel: &mut [u8]);
+pub fn store_bits(format: Format, value: [u32; 4], texel: &mut [u8]); // the low bits of each channel, unconverted: ClearValue::Bits
 pub fn block(format: Format, block: &[u8]) -> [[u32; 4]; 16]; // BC1 to BC7
 pub fn pack_sampler(desc: &SamplerDesc, border: u32) -> [u8; SAMPLER_BYTES]; // border: index into borders()
 pub fn borders() -> &'static Borders;
@@ -8592,6 +8596,7 @@ pub struct Plane { pub base: *mut u8, pub row: u32, pub layer: u64, pub layers: 
 pub struct Stream { pub base: *const u8, pub size: u32, pub stride: u32 }
 pub struct Drawing<'a> {
     pub state: &'a GraphicsDesc,
+    pub topology: Topology, // counts in place of the state's
     pub vertex: &'a dyn Program,
     pub pixel: Option<&'a dyn Program>,
     pub color: [Option<Plane>; 8],
@@ -9556,8 +9561,8 @@ pub struct Pending { state: () }
 impl Pending { pub fn wait(&self) -> Result<Arc<Ready>, Refused>; }
 
 /// For Direct3D 10 to 12. Drops outputs nobody reads, gives 0 for what is missing, packs the
-/// rest into the rasterizer's 32 slots. `primitive`: the slot where a
-/// geometry shader writes SV_PrimitiveID, which `to` then reads, flat.
+/// rest into the rasterizer's 32 slots. `primitive`: where a geometry shader
+/// writes SV_PrimitiveID (slot * 4 + component), which `to` then reads, flat.
 pub fn link(from: &Shader, to: &Shader, primitive: Option<u32>) -> (Shader, Shader);
 
 /// Everything that chooses a pipeline, equal bit for bit.
@@ -9613,8 +9618,9 @@ pub trait BackBuffer: Send + Sync {
     /// Takes it out of the output merger, as a flip does.
     fn unbind(&self);
 }
+/// `number`: the program's name of `format`; DXGI's 89 is made in 24.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub struct ChainDesc { pub width: u32, pub height: u32, pub format: Format, pub buffers: u32, pub samples: u32, pub usage: u32, pub flags: u32, pub model: Model }
+pub struct ChainDesc { pub width: u32, pub height: u32, pub format: Format, pub number: u32, pub buffers: u32, pub samples: u32, pub usage: u32, pub flags: u32, pub model: Model }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Model { Discard, Sequential, FlipSequential, FlipDiscard }
 /// Direct3D 9's chains, and DXGI's.

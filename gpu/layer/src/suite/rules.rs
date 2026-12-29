@@ -7,10 +7,11 @@ use crate::{Finished, Hold};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use opos_gputypes::backend::Purpose;
 use opos_gputypes::shader::{Io, Stage, Sys};
 use opos_gputypes::usage::*;
 use opos_gputypes::*;
-use opos_winabi::gpu::{QUEUE_COMPUTE, QUEUE_COPY, QUEUE_GRAPHICS};
+use opos_winabi::gpu::{MAX_BUFFERS, QUEUE_COMPUTE, QUEUE_COPY, QUEUE_GRAPHICS};
 
 /// Collects the rules that were broken as they should be.
 #[derive(Default)]
@@ -165,6 +166,7 @@ fn complete(met: Vec<&'static str>) {
         include_str!("../heap.rs"),
         include_str!("../list.rs"),
         include_str!("../pipeline.rs"),
+        include_str!("../pool.rs"),
     ];
     let mut count = 0;
     for line in sources.iter().flat_map(|s| s.lines()).filter(|l| !l.trim_start().starts_with("//")) {
@@ -181,7 +183,8 @@ fn descriptions(r: &Rig, b: &mut Broken, other: &crate::Device) {
     b.by("memory of no bytes", d.memory(0));
     b.by("a heap without room", d.views(0));
     b.by("a heap without room", d.samplers(0));
-    b.by("a chain of two to four pictures", d.chain(1, 8, 8, Format::Bgra8Unorm, 5));
+    b.by("a chain of two pictures or more, but not more than fit", d.chain(1, 8, 8, Format::Bgra8Unorm, MAX_BUFFERS as u32 + 1));
+    b.by("a heap holds views or samplers", d.plain_heap(Purpose::Data, 4096));
     b.by("a format no window shows", d.chain(1, 8, 8, Format::R8Unorm, 2));
 
     let base = flat(Format::Rgba8Unorm, 16, 16, SAMPLED);
@@ -356,6 +359,8 @@ fn commands(r: &Rig, b: &mut Broken, other: &crate::Device) {
     c("a rectangle turned inside out", Command::Scissors(vec![[1, 0, 0, 1]]));
     c("an address that is no heap's", Command::Heaps { views: at, samplers: 0 });
     c("an address that is no heap's", Command::Heaps { views: r.samplers.address(), samplers: 0 });
+    let plain = r.device.plain_heap(Purpose::Views, 4096).unwrap();
+    c("a plain heap in a list that holds what it uses", Command::Heaps { views: plain.address, samplers: 0 });
 
     // Clears.
     let color = |change: &dyn Fn(&mut Attachment)| {
@@ -385,6 +390,29 @@ fn commands(r: &Rig, b: &mut Broken, other: &crate::Device) {
     c("depth in another format than its texture's", deep(&|t| t.format = Format::D32Float, Some(0.0), None));
     let shallow = r.device.texture(&flat(Format::D16Unorm, 8, 8, DEPTH)).unwrap();
     c("stencil in a format without it", deep(&|t| *t = attachment(&shallow, 0, 0), None, Some(1)));
+
+    // What a view shows, cleared.
+    let clear = |view: &ViewDesc, value, areas: &[[i32; 4]]| Command::ClearStorage { view: view.clone(), value, areas: areas.to_vec() };
+    let (float, bits) = (ClearValue::Float([0.5; 4]), ClearValue::Bits([1, 2, 3, 4]));
+    let view = |stride, format, write| ViewDesc::Buffer { buffer: r.cut(0, 64), stride, format, write, counter: None };
+    c("a clear of a view that is only read", clear(&view(0, Format::R32Float, false), float, &[]));
+    c("whole numbers and words are cleared by their bits", clear(&view(0, Format::R32Uint, true), float, &[]));
+    c("whole numbers and words are cleared by their bits", clear(&view(0, Format::Unknown, true), float, &[]));
+    c("a view of whole structures", clear(&view(12, Format::Unknown, true), bits, &[]));
+    c("an area outside the picture", clear(&view(16, Format::Unknown, true), bits, &[[0, 0, 5, 1]]));
+    c("an area outside the picture", clear(&view(0, Format::Rgba8Unorm, true), bits, &[[0, 0, 4, 2]]));
+    c("a view its texture was not made for", clear(&stored(&r.picture, 0), float, &[]));
+    c("an area outside the picture", clear(&stored(&r.color, 2), float, &[[0, 0, 17, 16]]));
+    let good = [clear(&ViewDesc::Null(Dimension::D2), float, &[[5, 5, 9, 9]]), clear(&view(16, Format::Unknown, true), bits, &[[1, 0, 4, 1]]), clear(&stored(&r.color, 2), float, &[[0, 0, 16, 16]])];
+    good.into_iter().for_each(|c| _ = fine(r.list(QUEUE_COMPUTE, |l| l.push(c))));
+
+    // Topologies.
+    b.by("a topology without a pipeline", r.one(Command::Topology(Topology::Lines)));
+    b.by("a topology of another kind than its pipeline's", r.drawn(|l| l.push(Command::Topology(Topology::LineStrip))));
+    fine(r.drawn(|l| l.push(Command::Topology(Topology::TriangleFan))));
+    // (Piece 10.)
+    assert_eq!(r.drawn(|l| l.push(Command::Topology(Topology::TrianglesAdjacent))).err(), Some(Error::Unsupported));
+    let c = &mut |why, command| b.by(why, r.one(command));
 
     // Queries and conditions.
     let begin = |kind, to| Command::QueryBegin { kind, to };
@@ -424,6 +452,15 @@ fn commands(r: &Rig, b: &mut Broken, other: &crate::Device) {
     c("a use only textures have", barrier(Some(r.bytes.clone()), None, Use::Common, Use::Screen));
     b.by("a use its queue does not know", r.list(QUEUE_COPY, |l| l.push(barrier(None, None, Use::CopyTo, Use::Sampled))));
     b.by("a use its queue does not know", r.list(QUEUE_COMPUTE, |l| l.push(barrier(None, None, Use::CopyTo, Use::Target))));
+}
+
+/// A mip of a texture, to be written.
+fn stored(t: &Texture, level: u32) -> ViewDesc {
+    let mut view = texture_view(t, t.desc.format);
+    if let ViewDesc::Texture { mip, mips, write, .. } = &mut view {
+        (*mip, *mips, *write) = (level, 1, true);
+    }
+    view
 }
 
 fn draws(r: &Rig, b: &mut Broken, other: &crate::Device) {
@@ -531,6 +568,33 @@ fn copies(r: &Rig, b: &mut Broken) {
     c("depth does not resolve", resolve(deep(4), deep(1), Format::R32Float));
     let plain = |samples| part(&r.device.texture(&TextureDesc { samples, ..flat(Format::R32Float, 64, 64, TARGET) }).unwrap(), 0, 0);
     c("depth does not resolve", resolve(plain(4), deep(1), Format::R32Float));
+    // Areas of them, one of several samples or all in one.
+    let some = |from: Part, area, to: Part, at, format, how| Command::ResolveArea { from, area, to, at, format, how };
+    use ResolveHow::{Average, First, Max, Min};
+    let (small, unorm) = (area(8, 8, 16, 24), Format::Rgba8Unorm);
+    c("a resolve goes from samples to none", some(color(0), small, color(1), [0; 2], unorm, Average));
+    c("a resolve of a flat picture", some(samples(), Area { z1: 2, ..small }, color(0), [0; 2], unorm, Average));
+    c("a resolve of a flat picture", some(samples(), small, part(&r.volume, 0, 0), [0; 2], unorm, Average));
+    c("an area outside the picture", some(samples(), area(60, 0, 65, 1), color(0), [0; 2], unorm, Average));
+    c("an area outside the picture", some(samples(), small, color(0), [57, 0], unorm, Average));
+    c("an area outside the picture", some(samples(), small, color(1), [0, 17], unorm, Average));
+    c("an area outside the picture", some(samples(), small, color(0), [0, u32::MAX], unorm, Average));
+    c("a resolve in a format of another family", some(samples(), small, color(0), [0; 2], Format::Rg16Float, Average));
+    c("whole numbers have no middle", some(samples(), small, color(0), [0; 2], Format::Rgba8Uint, Average));
+    let both = |samples| r.device.texture(&TextureDesc { samples, ..flat(Format::D24UnormS8, 64, 64, DEPTH) }).unwrap();
+    let (many, one) = (both(4), both(1));
+    let stencil = |t| Part { plane: 1, ..part(t, 0, 0) };
+    c("a resolve between two planes", some(stencil(&many), small, part(&one, 0, 0), [0; 2], Format::D24UnormS8, Min));
+    c("depth resolves in its own format", some(part(&many, 0, 0), small, part(&one, 0, 0), [0; 2], Format::R24UnormX8, Min));
+    c("whole numbers have no middle", some(stencil(&many), small, stencil(&one), [0; 2], Format::D24UnormS8, Average));
+    for good in [
+        some(samples(), small, color(1), [24, 16], unorm, Average),
+        some(samples(), small, color(0), [56, 48], Format::Rgba8Uint, Max),
+        some(part(&many, 0, 0), small, part(&one, 0, 0), [0; 2], Format::D24UnormS8, Average),
+        some(stencil(&many), small, stencil(&one), [0; 2], Format::D24UnormS8, First),
+    ] {
+        fine(r.one(good));
+    }
     c("depth and samples are copied whole", copy(plain(1), area(0, 0, 8, 8), deep(1), [0; 3]));
     c("depth and samples are copied whole", copy(deep(1), area(0, 0, 8, 8), plain(1), [0; 3]));
     fine(r.one(copy(plain(1), all, deep(1), [0; 3])));
@@ -865,7 +929,8 @@ fn number(n: &mut Random) -> u32 {
     }
 }
 
-fn command(r: &Rig, n: &mut Random) -> Command {
+/// Any command, now and then a good one.
+pub fn command(r: &Rig, n: &mut Random) -> Command {
     const USES: [Use; 13] =
         [Use::Common, Use::Target, Use::DepthWrite, Use::DepthRead, Use::Sampled, Use::Storage, Use::CopyFrom, Use::CopyTo, Use::Vertex, Use::Index, Use::Constant, Use::Indirect, Use::Screen];
     let textures = [&r.color, &r.picture, &r.depth, &r.samples, &r.volume, &r.blocks];
@@ -885,7 +950,7 @@ fn command(r: &Rig, n: &mut Random) -> Command {
         area(0, 0, 4 << n.below(5), 4 << n.below(5))
     };
     let at = |n: &mut Random| if n.below(6) == 0 { n.next() << 8 | n.next() } else { r.bytes.memory.address + n.below(1024) as u64 * 64 };
-    match n.below(27) {
+    match n.below(30) {
         0 => Command::Pipeline(if n.below(3) == 0 { r.dispatch.clone() } else { r.draw.clone() }),
         1 => Command::Heaps { views: r.views.address(), samplers: r.samplers.address() },
         2 => Command::Root { compute: n.below(2) == 0, first: number(n) as u8, count: 1 + n.below(17) as u8, words: [number(n); 16] },
@@ -917,6 +982,25 @@ fn command(r: &Rig, n: &mut Random) -> Command {
         23 => Command::QueryBegin { kind: QueryKind::Samples, to: buffer(n) },
         24 => Command::QueryEnd { kind: *n.one(&[QueryKind::Time, QueryKind::Samples]), to: buffer(n) },
         25 => Command::Predicate { from: Some(buffer(n)), equal_zero: true },
+        26 => Command::Topology(*n.one(&[Topology::Points, Topology::Lines, Topology::Triangles, Topology::TriangleStrip, Topology::TrianglesAdjacent, Topology::Patches(3)])),
+        27 => {
+            let view = match n.below(3) {
+                0 => ViewDesc::Buffer { buffer: buffer(n), stride: number(n) & !3, format: *n.one(&[Format::Unknown, Format::R32Uint, Format::Rgba8Unorm]), write: n.below(8) != 0, counter: None },
+                1 => ViewDesc::Null(Dimension::D2),
+                _ => {
+                    let Part { texture, mip, layer, plane } = part(n);
+                    let (format, dimension) = (texture.desc.format, texture.desc.dimension);
+                    ViewDesc::Texture { texture, format, dimension, mip, mips: 1, layer, layers: 1 + number(n) / 2 % 3, plane, swizzle: [0, 1, 2, 3], write: n.below(8) != 0 }
+                }
+            };
+            let value = if n.below(2) == 0 { ClearValue::Float([0.5; 4]) } else { ClearValue::Bits([number(n); 4]) };
+            Command::ClearStorage { view, value, areas: (0..n.below(3)).map(|_| [number(n) as i32, number(n) as i32, 1 + n.below(64) as i32, 1 + n.below(64) as i32]).collect() }
+        }
+        28 => {
+            let (from, to) = if n.below(2) == 0 { (super::rig::part(&r.samples, 0, 0), super::rig::part(&r.color, 0, 0)) } else { (part(n), part(n)) };
+            let how = *n.one(&[ResolveHow::Average, ResolveHow::Min, ResolveHow::Max, ResolveHow::First]);
+            Command::ResolveArea { from, area: area(n), to, at: [number(n), number(n)], format: Format::Rgba8Unorm, how }
+        }
         _ => Command::StencilRef(0),
     }
 }

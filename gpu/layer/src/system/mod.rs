@@ -4,6 +4,8 @@
 #[cfg(any(test, feature = "host"))]
 pub mod host;
 pub mod kernel;
+#[cfg(any(test, feature = "host"))]
+mod screen;
 mod section;
 
 use alloc::sync::Arc;

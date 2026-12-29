@@ -9,7 +9,7 @@ use crate::device::Shared;
 use crate::draw::{Drawing, Range, Root, dirty};
 use crate::engine::{Engine, Mode};
 use crate::forms::*;
-use crate::graphics::Graphics;
+use crate::graphics::{Graphics, topology};
 use crate::kit::{Fill, Shape, TOGETHER, fills, moves as words};
 use crate::layout::{Plane, mip_size};
 use crate::moves::{self, Piece};
@@ -72,7 +72,7 @@ impl List<'_> {
         match command {
             Command::Pipeline(p) if p.any().is::<Compute>() => self.computing = Some(p.clone()),
             Command::Pipeline(p) => {
-                d.pipeline = Some(p.clone());
+                (d.pipeline, d.topology) = (Some(p.clone()), None);
                 d.dirty |= dirty::PIPELINE;
             }
             Command::Heaps { views, samplers } => {
@@ -145,9 +145,13 @@ impl List<'_> {
             Command::QueryBegin { kind, to } => return self.begin(*kind, at(to)),
             Command::QueryEnd { kind, to } => return self.end(*kind, at(to)),
             Command::Predicate { from, equal_zero } => self.predicate(from.as_ref().map(at), *equal_zero),
+            Command::Topology(t) => {
+                d.topology = Some(topology(*t)?);
+                d.dirty |= dirty::TOPOLOGY;
+            }
             Command::Marker(_) => {}
             // Not before the driver has run on a chip.
-            Command::Topology(_) | Command::Outputs(_) | Command::DrawFilled { .. } | Command::ClearStorage { .. } | Command::ResolveArea { .. } => return Err(Error::Unsupported),
+            Command::Outputs(_) | Command::DrawFilled { .. } | Command::ClearStorage { .. } | Command::ResolveArea { .. } => return Err(Error::Unsupported),
         }
         Ok(())
     }
@@ -210,7 +214,8 @@ impl List<'_> {
     }
 
     fn topology(&self) -> u32 {
-        self.drawing.pipeline.as_ref().and_then(|p| p.any().downcast_ref::<Graphics>()).map_or(0, |p| p.topology)
+        let own = || self.drawing.pipeline.as_ref().and_then(|p| p.any().downcast_ref::<Graphics>()).map_or(0, |p| p.topology);
+        self.drawing.topology.unwrap_or_else(own)
     }
 
     /// Everything threads that compute need before their constants.

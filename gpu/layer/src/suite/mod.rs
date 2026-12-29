@@ -4,10 +4,14 @@
 //! calls [`tests`]. A test that fails panics.
 
 mod chains;
+mod codes;
+mod heaps;
 mod lifetime;
+mod pool;
 mod queues;
 mod rig;
 mod rules;
+mod safe;
 mod shaders;
 
 #[cfg(test)]
@@ -50,6 +54,16 @@ pub fn tests() -> &'static [(&'static str, Test)] {
         ("memory_shared", lifetime::shared),
         ("memory_given_back", lifetime::given_back),
         ("chains", chains::turns),
+        ("codes_once", codes::once),
+        ("codes_let_go", codes::let_go),
+        ("heaps_plain", heaps::plain),
+        ("pool_many", pool::many),
+        ("pool_random", pool::random),
+        ("pool_lifetimes", pool::lifetimes),
+        ("safe_left_out", safe::left_out),
+        ("safe_random", safe::random),
+        ("chains_room", chains::room),
+        ("chains_damage", chains::damage),
     ]
 }
 
@@ -61,7 +75,7 @@ pub fn system() -> Arc<dyn System> {
     crate::system::open(adapter.id).expect("opening the software adapter").0
 }
 
-/// The suite on the host. Pipelines need piece 5's check of shaders.
+/// The suite on the host.
 #[cfg(test)]
 mod host {
     fn run(name: &str) {
@@ -77,61 +91,51 @@ mod host {
     }
 
     #[test]
-    #[ignore = "waits: 5"]
     fn rules_good() {
         run("rules_good");
     }
 
     #[test]
-    #[ignore = "waits: 5"]
     fn rules_broken() {
         run("rules_broken");
     }
 
     #[test]
-    #[ignore = "waits: 5"]
     fn rules_barriers() {
         run("rules_barriers");
     }
 
     #[test]
-    #[ignore = "waits: 5"]
     fn rules_depth() {
         run("rules_depth");
     }
 
     #[test]
-    #[ignore = "waits: 5"]
     fn rules_sizes() {
         run("rules_sizes");
     }
 
     #[test]
-    #[ignore = "waits: 5"]
     fn rules_root_writes() {
         run("rules_root_writes");
     }
 
     #[test]
-    #[ignore = "waits: 5"]
     fn rules_queues() {
         run("rules_queues");
     }
 
     #[test]
-    #[ignore = "waits: 5"]
     fn rules_random() {
         run("rules_random");
     }
 
     #[test]
-    #[ignore = "waits: 5"]
     fn rules_random_descriptions() {
         run("rules_random_descriptions");
     }
 
     #[test]
-    #[ignore = "waits: 5"]
     fn lifetime_held() {
         run("lifetime_held");
     }
@@ -142,7 +146,6 @@ mod host {
     }
 
     #[test]
-    #[ignore = "waits: 5"]
     fn lifetime_views() {
         run("lifetime_views");
     }
@@ -158,13 +161,11 @@ mod host {
     }
 
     #[test]
-    #[ignore = "waits: 5"]
     fn lifetime_threads() {
         run("lifetime_threads");
     }
 
     #[test]
-    #[ignore = "waits: 5"]
     fn queues_in_order() {
         run("queues_in_order");
     }
@@ -190,7 +191,6 @@ mod host {
     }
 
     #[test]
-    #[ignore = "waits: 5"]
     fn queues_lost() {
         run("queues_lost");
     }
@@ -218,5 +218,55 @@ mod host {
     #[test]
     fn chains() {
         run("chains");
+    }
+
+    #[test]
+    fn codes_once() {
+        run("codes_once");
+    }
+
+    #[test]
+    fn codes_let_go() {
+        run("codes_let_go");
+    }
+
+    #[test]
+    fn heaps_plain() {
+        run("heaps_plain");
+    }
+
+    #[test]
+    fn pool_many() {
+        run("pool_many");
+    }
+
+    #[test]
+    fn pool_random() {
+        run("pool_random");
+    }
+
+    #[test]
+    fn pool_lifetimes() {
+        run("pool_lifetimes");
+    }
+
+    #[test]
+    fn safe_left_out() {
+        run("safe_left_out");
+    }
+
+    #[test]
+    fn safe_random() {
+        run("safe_random");
+    }
+
+    #[test]
+    fn chains_room() {
+        run("chains_room");
+    }
+
+    #[test]
+    fn chains_damage() {
+        run("chains_damage");
     }
 }

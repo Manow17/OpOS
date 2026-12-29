@@ -245,6 +245,7 @@ dependencies = [
  "opos-d3d-abi",
  "opos-d3d-common",
  "opos-d3d-dxgi",
+ "opos-dxcontainer",
  "opos-gpu",
  "opos-gputypes",
  "opos-winabi",

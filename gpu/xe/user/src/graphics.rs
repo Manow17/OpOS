@@ -107,11 +107,11 @@ fn second(targets: &[Target]) -> bool {
 impl Graphics {
     /// `counted`: its work shows in statistics.
     pub fn new(shared: &Shared, d: &GraphicsDesc, counted: bool) -> Result<Graphics, Error> {
-        use Topology::*;
         // Not before the driver has run on a chip.
-        if d.middle.is_some() || !matches!(d.topology, Points | Lines | LineStrip | Triangles | TriangleStrip | TriangleFan) {
+        if d.middle.is_some() {
             return Err(Error::Unsupported);
         }
+        let topology = topology(d.topology)?;
         let read = d.pixel.as_ref().map_or(Vec::new(), |p| read(p));
         let vertex = trimmed(&d.vertex, &read)?;
         let key = |stage| Key { stage, elements: d.elements.clone(), inputs: Vec::new(), targets: d.targets.len() as u8, samples: d.samples, dual: false };
@@ -153,7 +153,7 @@ impl Graphics {
             vertex: vertices,
             pixel,
             slots,
-            topology: topology(d.topology),
+            topology,
             cut: d.strip_cut,
             clip,
             depth: d.depth,
@@ -231,8 +231,9 @@ impl Maker<'_> {
         put(&mut self.words, &vf_statistics::FORM, |f| {
             f.set(vf_statistics::STATISTICS_ENABLE, self.counted);
         });
+        let topology = topology(self.d.topology)?;
         put(&mut self.words, &vf_topology::FORM, |f| {
-            f.set(vf_topology::PRIMITIVE_TOPOLOGY_TYPE, topology(self.d.topology));
+            f.set(vf_topology::PRIMITIVE_TOPOLOGY_TYPE, topology);
         });
         Ok((slots, count as u32))
     }
@@ -409,16 +410,17 @@ impl Maker<'_> {
 /// being the one all share (9:203).
 pub const FAN_FIRST: u32 = 1;
 
-pub fn topology(t: Topology) -> u32 {
-    match t {
+/// As the hardware numbers them. The others need stages that are refused.
+pub fn topology(t: Topology) -> Result<u32, Error> {
+    Ok(match t {
         Topology::Points => 1,
         Topology::Lines => 2,
         Topology::LineStrip => 3,
         Topology::Triangles => 4,
         Topology::TriangleStrip => 5,
         Topology::TriangleFan => 6,
-        _ => unreachable!("a pipeline with such a topology is refused"),
-    }
+        _ => return Err(Error::Unsupported),
+    })
 }
 
 /// How a target blends: source, destination, function; colours and alpha.

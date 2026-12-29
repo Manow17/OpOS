@@ -3,6 +3,7 @@
 //! are numbers of the test program, which work across its devices like the
 //! kernel's.
 
+use super::screen;
 use super::section::{self, Handle, check};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -48,6 +49,34 @@ impl Objects {
     }
 }
 
+/// Whether a fence of the screen's is there, a point is reached (one of a
+/// closed fence is), and raising a fence, for `screen.rs`.
+pub(super) fn is_open(fence: u64) -> bool {
+    objects().fences.contains_key(&fence)
+}
+
+pub(super) fn is_reached(point: &Point) -> bool {
+    objects().reached(point).unwrap_or(true)
+}
+
+pub(super) fn raise(point: Point) -> Result<(), Error> {
+    let mut objects = objects();
+    let fence = objects.fences.get_mut(&point.fence).ok_or(BAD_HANDLE)?;
+    if point.value < fence.value {
+        return Err(Error::Invalid("a fence does not go back"));
+    }
+    fence.value = point.value;
+    fence.events.retain(|&(value, event)| {
+        let waits = value > point.value;
+        if !waits {
+            set(event);
+        }
+        waits
+    });
+    RAISED.notify_all();
+    Ok(())
+}
+
 /// The host as a [`System`]: the software adapter, without engines.
 pub struct Host {
     crew: Arc<dyn Crew>,
@@ -56,7 +85,7 @@ pub struct Host {
 pub fn system() -> Arc<dyn System> {
     // More would be in the way of the other tests of a run.
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    Arc::new(Host { crew: opos_crew::start(threads) })
+    Arc::new(Host { crew: opos_crew::shared(threads) })
 }
 
 /// A device over [`null`](crate::null) on the host.
@@ -131,21 +160,7 @@ impl System for Host {
     }
 
     fn signal(&self, point: Point) -> Result<(), Error> {
-        let mut objects = objects();
-        let fence = objects.fences.get_mut(&point.fence).ok_or(BAD_HANDLE)?;
-        if point.value < fence.value {
-            return Err(Error::Invalid("a fence does not go back"));
-        }
-        fence.value = point.value;
-        fence.events.retain(|&(value, event)| {
-            let waits = value > point.value;
-            if !waits {
-                set(event);
-            }
-            waits
-        });
-        RAISED.notify_all();
-        Ok(())
+        raise(point)
     }
 
     fn wait(&self, points: &[Point], all: bool, timeout: i64) -> Result<bool, Error> {
@@ -182,12 +197,12 @@ impl System for Host {
         None
     }
 
-    fn chain(&self, _: &abi::NewChain) -> Result<u32, Error> {
-        Err(Error::Unsupported)
+    fn chain(&self, new: &abi::NewChain) -> Result<u32, Error> {
+        Ok(screen::chain(new))
     }
 
-    fn present(&self, _: &abi::Present) -> Result<(), Error> {
-        Err(Error::Unsupported)
+    fn present(&self, present: &abi::Present) -> Result<(), Error> {
+        screen::present(present)
     }
 
     fn crew(&self) -> Arc<dyn Crew> {

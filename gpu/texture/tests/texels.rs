@@ -3,7 +3,7 @@
 mod record;
 
 use opos_gputypes::Format;
-use opos_texture::{Kind, bytes, from_number, kind, load, store};
+use opos_texture::{Kind, bytes, from_number, kind, load, store, store_bits};
 use record::{Random, Record, all, flat};
 
 /// The formats that are not made of blocks.
@@ -90,6 +90,48 @@ fn depth_is_stored_as_warp_does() {
 }
 
 /// Every value of 8 and 16 bits there and back.
+/// What WARP's `ClearUnorderedAccessViewUint` leaves of these numbers.
+#[test]
+fn bits_are_warps() {
+    use Format::*;
+    const VALUE: [u32; 4] = [0xF1F2_F301, 0xE1E2_E302, 0xD1D2_D303, 0xC1C2_C305];
+    let list: &[(Format, &[u8])] = &[
+        (Rgba32Uint, &[0x01, 0xF3, 0xF2, 0xF1, 0x02, 0xE3, 0xE2, 0xE1, 0x03, 0xD3, 0xD2, 0xD1, 0x05, 0xC3, 0xC2, 0xC1]),
+        (Rgba16Float, &[0x01, 0xF3, 0x02, 0xE3, 0x03, 0xD3, 0x05, 0xC3]),
+        (Rgb10a2Unorm, &[0x01, 0x0B, 0x3C, 0x70]),
+        (Rgb10a2Uint, &[0x01, 0x0B, 0x3C, 0x70]),
+        (R11g11b10Float, &[0x01, 0x13, 0xD8, 0xC0]),
+        (Rgba8Unorm, &[1, 2, 3, 5]),
+        (Rgba8Uint, &[1, 2, 3, 5]),
+        (Rgba8Sint, &[1, 2, 3, 5]),
+        (Bgra8Unorm, &[3, 2, 1, 5]),
+        (A8Unorm, &[5]),
+        (R8Unorm, &[1]),
+        (R16Snorm, &[0x01, 0xF3]),
+        (B5g6r5Unorm, &[0x43, 0x08]),
+        (B5g5r5a1Unorm, &[0x43, 0x84]),
+        (Bgra4Unorm, &[0x23, 0x51]),
+    ];
+    for (format, want) in list {
+        let mut texel = [0xAA; 16];
+        store_bits(*format, VALUE, &mut texel);
+        assert_eq!(&texel[..want.len()], *want, "{format:?}");
+        assert!(texel[want.len()..].iter().all(|b| *b == 0xAA), "{format:?}");
+    }
+}
+
+/// In formats of whole numbers, bits that fit are what a shader stores.
+#[test]
+fn bits_that_fit_are_numbers() {
+    for format in plain().filter(|f| kind(*f) != Kind::Float) {
+        let (mut bits, mut stored) = ([0; 16], [0; 16]);
+        store_bits(format, [1, 0, 3, 2], &mut bits);
+        store(format, [1, 0, 3, 2], &mut stored);
+        let written = !matches!(format, Format::Rgb32Uint | Format::Rgb32Sint | Format::X24G8Uint | Format::X32G8Uint);
+        assert!(!written && bits == [0; 16] || bits == stored, "{format:?}");
+    }
+}
+
 #[test]
 fn small_texels_come_back() {
     for format in plain().filter(|&f| bytes(f) <= 2) {

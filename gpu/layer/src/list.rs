@@ -17,7 +17,15 @@ pub enum Checks {
     Full,
     /// Only what keeps reads and writes inside memory. A command that breaks
     /// that is left out, the rest is drawn; barriers are never refused.
-    /// (Piece 9: until then `finish` says `Unsupported`.)
+    ///
+    /// What a left-out command would have set counts as not set: no pipeline
+    /// (draws are left out until the next good one), no targets, no vertices.
+    /// Areas of clears are clipped. `finish` only fails where memory, the
+    /// device or a command its back end does not have at all fails it.
+    ///
+    /// Still the program's to keep right, as nobody sees it before it runs:
+    /// addresses that indirect commands read from memory, what shaders add to
+    /// an address in the root, slots they compute, entries of plain heaps.
     Safe,
 }
 
@@ -33,6 +41,7 @@ pub struct List {
     device: Weak<Inner>,
     queue: u32,
     hold: Hold,
+    checks: Checks,
     commands: Vec<Command>,
     /// The layer's pipelines, one for each `Command::Pipeline`, which
     /// carries the back end's own.
@@ -42,7 +51,7 @@ pub struct List {
 
 impl List {
     pub(crate) fn new(device: &Arc<Inner>, queue: u32, hold: Hold, checks: Checks) -> List {
-        List { core: device.core.clone(), device: Arc::downgrade(device), queue, hold, commands: Vec::new(), made: Vec::new(), mistake: (checks == Checks::Safe).then_some(Error::Unsupported) }
+        List { core: device.core.clone(), device: Arc::downgrade(device), queue, hold, checks, commands: Vec::new(), made: Vec::new(), mistake: None }
     }
 
     pub fn push(&mut self, command: Command) {
@@ -55,7 +64,12 @@ impl List {
                     self.commands.push(Command::Pipeline(made.back.clone()));
                     self.made.push(pipeline);
                 }
-                None => self.mistake = Some(Error::Invalid("a pipeline that no device made")),
+                None if self.checks == Checks::Full => self.mistake = Some(Error::Invalid("a pipeline that no device made")),
+                // The checks leave it out.
+                None => {
+                    self.commands.push(Command::Pipeline(pipeline.clone()));
+                    self.made.push(pipeline);
+                }
             },
             Command::Indirect { ref layout, .. } => {
                 let layout = layout.clone();
@@ -80,7 +94,9 @@ impl List {
     /// Sets root words of the graphics or the compute pipelines.
     pub fn root(&mut self, compute: bool, first: u32, words: &[u32]) {
         if first as usize + words.len() > opos_gputypes::ROOT_WORDS {
-            self.mistake.get_or_insert(Error::Invalid("words outside the root"));
+            if self.checks == Checks::Full {
+                self.mistake.get_or_insert(Error::Invalid("words outside the root"));
+            }
             return;
         }
         for (i, some) in words.chunks(16).enumerate() {
@@ -108,16 +124,20 @@ impl List {
     }
 
     /// Checks the list and has the back end translate it.
-    pub fn finish(self) -> Result<Finished, Error> {
+    pub fn finish(mut self) -> Result<Finished, Error> {
         if let Some(mistake) = self.mistake {
             return Err(mistake);
         }
         self.core.well()?;
-        let mut checker = Checker::new(&self.core, self.queue);
+        let mut checker = Checker::new(&self.core, self.queue, self.hold, self.checks);
         let mut made = self.made.iter();
-        for command in &self.commands {
-            let pipeline = if matches!(command, Command::Pipeline(_)) { made.next() } else { None };
-            checker.step(command, pipeline)?;
+        let mut next = |command: &Command| if matches!(command, Command::Pipeline(_)) { made.next() } else { None };
+        match self.checks {
+            Checks::Full => self.commands.iter().try_for_each(|c| checker.step(c, next(c)))?,
+            Checks::Safe => self.commands.retain_mut(|c| {
+                let pipeline = next(c);
+                checker.keep(c, pipeline)
+            }),
         }
         let holds = checker.finish()?;
         let translate = || self.core.heed(self.core.back.translate(self.queue, &self.commands));
@@ -125,10 +145,6 @@ impl List {
             Some(device) => device.make(translate),
             None => translate(),
         }?;
-        let holds = match self.hold {
-            Hold::Everything => holds,
-            Hold::Nothing => Holds::default(),
-        };
         Ok(Finished { ready, holds: Arc::new(holds), queue: self.queue, core: self.core })
     }
 }

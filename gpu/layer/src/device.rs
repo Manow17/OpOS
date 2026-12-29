@@ -4,7 +4,7 @@ use crate::chain::Chain;
 use crate::base::Core;
 use crate::desc::{self, need};
 use crate::fence::Fence;
-use crate::heap::{SamplerHeap, ViewHeap};
+use crate::heap::{self, SamplerHeap, ViewHeap};
 use crate::list::{Checks, List};
 use crate::pipeline::{self, Made};
 use crate::queue::{Queue, Running};
@@ -52,6 +52,7 @@ impl Inner {
         });
         // They end here, without the lock.
         drop(over);
+        self.core.shaders.sweep();
     }
 
     /// Makes something of memory; tries again without what finished work
@@ -84,7 +85,7 @@ impl Drop for Inner {
 /// One adapter opened. Everything made from it keeps it alive.
 #[derive(Clone)]
 pub struct Device {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
 }
 
 impl Device {
@@ -133,9 +134,14 @@ impl Device {
 
     /// A texture in memory of its own.
     pub fn texture(&self, desc: &TextureDesc) -> Result<Texture, Error> {
+        self.texture_in(desc, |size, flags| self.inner.memory(size, flags))
+    }
+
+    /// A texture at the start of new memory, by its size and MEMORY_*.
+    pub(crate) fn texture_in(&self, desc: &TextureDesc, memory: impl FnOnce(u64, u32) -> Result<Arc<Memory>, Error>) -> Result<Texture, Error> {
         let layout = self.layout(desc)?;
         let flags = if desc.usage & usage::SCREEN != 0 { abi::MEMORY_SCREEN } else { 0 };
-        let memory = self.inner.memory(layout.size, flags)?;
+        let memory = memory(layout.size, flags)?;
         need(memory.address.is_multiple_of(layout.align.max(1)), "memory less aligned than the back end's textures")?;
         Ok(Texture { memory, offset: 0, desc: *desc, layout: Arc::new(layout) })
     }
@@ -176,7 +182,7 @@ impl Device {
         let core = self.core();
         core.well()?;
         let facts = pipeline::graphics(core, desc)?;
-        let back = self.inner.make(|| core.heed(pipeline::made(&*core.back, desc)))?;
+        let back = self.inner.make(|| core.heed(pipeline::made(core, desc)))?;
         Ok(Arc::new(Made { core: core.clone(), back, facts: Arc::new(facts) }))
     }
 
@@ -184,30 +190,35 @@ impl Device {
         let core = self.core();
         core.well()?;
         let facts = pipeline::compute(core, desc)?;
-        let back = self.inner.make(|| core.heed(core.back.code(&desc.shader).and_then(|code| core.back.compute(desc, &code))))?;
+        let back = self.inner.make(|| core.heed(core.shaders.code(core, &desc.shader).and_then(|code| core.back.compute(desc, &code))))?;
         Ok(Arc::new(Made { core: core.clone(), back, facts: Arc::new(facts) }))
     }
 
     /// Compiles ahead, on any thread. The same Arc is compiled once, by
-    /// this or by the first pipeline that names it. (Piece 9.)
-    pub fn prepare(&self, _shader: &Arc<Shader>) -> Result<(), Error> {
-        Err(Error::Unsupported)
+    /// this or by the first pipeline that names it; whoever needs it
+    /// meanwhile waits.
+    pub fn prepare(&self, shader: &Arc<Shader>) -> Result<(), Error> {
+        let core = self.core();
+        core.well()?;
+        self.inner.make(|| core.heed(pipeline::prepare(core, shader)))
     }
 
     /// A heap whose entries the layer does not know: only `Hold::Nothing`
-    /// lists use it. Written with `pack_*`, copied with memcpy. (Piece 9.)
-    pub fn plain_heap(&self, _purpose: Purpose, _bytes: u64) -> Result<Arc<Memory>, Error> {
-        Err(Error::Unsupported)
+    /// lists use it, by its address. Written with `pack_*`, copied with
+    /// memcpy. A slot that shaders may read has to be written first: a null
+    /// view is packed too.
+    pub fn plain_heap(&self, purpose: Purpose, bytes: u64) -> Result<Arc<Memory>, Error> {
+        self.inner.make(|| heap::plain(self.core(), purpose, bytes))
     }
 
-    /// (Piece 9.)
-    pub fn pack_view(&self, _desc: &ViewDesc) -> Result<[u8; VIEW_BYTES], Error> {
-        Err(Error::Unsupported)
+    /// An entry of a plain heap. It keeps nothing alive.
+    pub fn pack_view(&self, desc: &ViewDesc) -> Result<[u8; VIEW_BYTES], Error> {
+        heap::pack_view(self.core(), desc)
     }
 
-    /// (Piece 9.)
-    pub fn pack_sampler(&self, _desc: &SamplerDesc) -> Result<[u8; SAMPLER_BYTES], Error> {
-        Err(Error::Unsupported)
+    /// As [`Device::pack_view`].
+    pub fn pack_sampler(&self, desc: &SamplerDesc) -> Result<[u8; SAMPLER_BYTES], Error> {
+        heap::pack_sampler(self.core(), desc)
     }
 
     // ------------------------------------------------ work and its end ----
@@ -237,12 +248,14 @@ impl Device {
         Fence::new(self.core(), handle)
     }
 
-    /// Pictures for a window of this process, 2 to 4 of them.
+    /// Pictures for a window of this process, 2 to `MAX_BUFFERS` of them.
+    /// Shaders may read and write them too, where the back end has that.
     pub fn chain(&self, window: usize, width: u32, height: u32, format: Format, buffers: u32) -> Result<Chain, Error> {
         use Format::*;
-        need((2..=abi::MAX_BUFFERS as u32).contains(&buffers), "a chain of two to four pictures")?;
+        need((2..=abi::MAX_BUFFERS as u32).contains(&buffers), "a chain of two pictures or more, but not more than fit")?;
         need(matches!(format, Bgra8Unorm | Bgrx8Unorm | Rgba8Unorm | Rgb10a2Unorm | Rgba16Float), "a format no window shows")?;
-        let usage = usage::TARGET | usage::SCREEN;
+        let shaders = self.core().back.format(format) & (usage::SAMPLED | usage::STORAGE);
+        let usage = usage::TARGET | usage::SCREEN | shaders;
         let desc = TextureDesc { dimension: Dimension::D2, format, width, height, depth: 1, layers: 1, mips: 1, samples: 1, usage };
         let textures = (0..buffers).map(|_| self.texture(&desc)).collect::<Result<Vec<_>, _>>()?;
         Chain::new(self.core(), window, textures)
