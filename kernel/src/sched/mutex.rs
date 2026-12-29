@@ -3,6 +3,7 @@
 use super::priority::{self, KEY, Key};
 use super::thread::{State, Thread};
 use crate::sync::RacyCell;
+use crate::time;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -13,6 +14,10 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 /// Set in `RawMutex::state` while threads wait. The holder then lets go
 /// under [`KEY`], as everything about a mutex with waiters happens.
 const WAITERS: usize = 1;
+/// Who waited this long and comes next is given the lock. Others are only
+/// woken: until they run, whoever asks first has it, which saves a switch
+/// each time, but one that lets go and asks again at once is always first.
+const HAND_OVER_US: u64 = 10_000;
 
 /// The lock without its data.
 pub(super) struct RawMutex {
@@ -81,6 +86,9 @@ impl RawMutex {
         loop {
             {
                 let mut key = KEY.lock();
+                if listed && core::ptr::eq(self.owner(), &*t) {
+                    return; // it was handed over
+                }
                 loop {
                     if self.take_over(&mut key, &t) {
                         return;
@@ -120,11 +128,18 @@ impl RawMutex {
         super::without_interrupts(|| {
             let next = {
                 let mut key = KEY.lock();
-                let waiters = self.waiters(&mut key);
                 // The first of those with the highest priority.
-                let next = waiters.iter().rev().max_by_key(|t| t.priority()).cloned();
-                self.state.store(WAITERS, Ordering::Release);
+                let next = self.waiters(&mut key).iter().rev().max_by_key(|t| t.priority()).cloned();
+                let late = next.as_ref().filter(|t| priority::waited(&mut key, t) >= time::us_to_ticks(HAND_OVER_US));
+                let holder = late.map_or(0, |t| Arc::as_ptr(t) as usize);
+                let waiters = self.waiters(&mut key);
+                waiters.retain(|w| Arc::as_ptr(w) as usize != holder);
+                let contended = !waiters.is_empty();
+                self.state.store(holder | if contended { WAITERS } else { 0 }, Ordering::Release);
                 super::with_current(|t| priority::let_go(&mut key, t, self));
+                if let Some(t) = late {
+                    priority::took(&mut key, t, self, contended);
+                }
                 next
             };
             if let Some(t) = next {

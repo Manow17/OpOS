@@ -39,11 +39,13 @@ use crate::sync::{RacyCell, SpinLock};
 use crate::{time, timer};
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use runqueue::RunQueue;
+use thread::NOWHERE;
 
 pub const DEFAULT_PRIORITY: u8 = 8;
 /// Kernel threads that serve devices and timers: above every program (15 at
@@ -236,6 +238,17 @@ pub fn threads() -> Vec<Arc<Thread>> {
     THREADS.lock().iter().filter_map(Weak::upgrade).collect()
 }
 
+/// What a thread is and where it waits (for the self-tests).
+pub fn whereabouts(t: &Thread) -> String {
+    let ago = |then: &AtomicU64| time::ticks_to_ms(cpu::rdtsc().saturating_sub(then.load(Ordering::Relaxed)));
+    let queue = match percpu::get(t.queued_on.load(Ordering::SeqCst)) {
+        Some(c) => format!("queue {} at {} behind {}", c.index, t.queued_level.load(Ordering::Relaxed), c.sched.current_priority.load(Ordering::Relaxed)),
+        None => format!("no queue, last CPU {}", t.last_cpu()),
+    };
+    let left = t.boost_end.load(Ordering::Relaxed).saturating_sub(t.run_tsc.load(Ordering::Relaxed));
+    format!("{} at {} in {queue}, flags {:#x}, ready since {} ms, on a CPU {} ms ago, {} us of a boost left", t.state().name(), t.priority(), t.flags.load(Ordering::SeqCst), ago(&t.ready_since), ago(&t.slice_start), time::ticks_to_us(left))
+}
+
 /// Index of the CPU the caller is running on (may change right after).
 pub fn cpu_index() -> usize {
     without_interrupts(|| percpu::this().index)
@@ -406,8 +419,10 @@ pub fn init_ap(cpu: &'static PerCpu) {
 
 /// Picks a CPU for a thread that became ready: its last CPU if that is idle,
 /// any idle CPU, the CPU running the lowest-priority thread it can preempt,
-/// and finally the least loaded CPU.
-fn choose_cpu(t: &Thread) -> usize {
+/// and finally the least loaded CPU, before those that run something more
+/// important: they may do so for long. Not CPU `but` (`NOWHERE`: any), if there
+/// is another.
+fn choose_cpu(t: &Thread, but: usize) -> usize {
     if let Some(c) = t.affinity {
         return c;
     }
@@ -418,7 +433,7 @@ fn choose_cpu(t: &Thread) -> usize {
     if t.on_cpu.load(Ordering::SeqCst) {
         return last;
     }
-    let usable = |p: &PerCpu| p.online.load(Ordering::Acquire) && p.sched.is_ready();
+    let usable = |p: &PerCpu| p.online.load(Ordering::Acquire) && p.sched.is_ready() && p.index != but;
     let idle = |p: &PerCpu| usable(p) && p.sched.is_idle() && p.sched.ready_count() == 0;
     if percpu::get(last).is_some_and(idle) {
         return last;
@@ -434,7 +449,8 @@ fn choose_cpu(t: &Thread) -> usize {
     {
         return p.index;
     }
-    let load = |p: &PerCpu| p.sched.ready_count() + usize::from(!p.sched.is_idle());
+    const ABOVE: usize = 1 << 32;
+    let load = |p: &PerCpu| p.sched.ready_count() + usize::from(!p.sched.is_idle()) + if prio(p) > priority { ABOVE } else { 0 };
     let mut best = (usize::MAX, last);
     if let Some(p) = percpu::get(last).filter(|p| usable(p)) {
         best = (load(p), last);
@@ -454,14 +470,14 @@ fn preempts(cpu: &PerCpu, priority: u8) -> bool {
 /// Makes a ready thread runnable on some CPU.
 pub(crate) fn enqueue(t: Arc<Thread>) {
     t.ready_since.store(cpu::rdtsc(), Ordering::Relaxed);
-    enqueue_moved(t);
+    enqueue_moved(t, NOWHERE);
 }
 
 /// [`enqueue`] for a thread that was ready before, on another queue or
-/// level.
-fn enqueue_moved(t: Arc<Thread>) {
+/// level; not on CPU `but`.
+fn enqueue_moved(t: Arc<Thread>, but: usize) {
     without_interrupts(|| {
-        let target = choose_cpu(&t);
+        let target = choose_cpu(&t, but);
         let cpu = percpu::get(target).expect("enqueue on a CPU that does not exist");
         let unpinned = t.affinity.is_none();
         let priority = {
@@ -540,9 +556,16 @@ fn spread(cpu: &PerCpu) {
             t
         };
         if let Some(t) = moved {
-            enqueue_moved(t);
+            enqueue_moved(t, NOWHERE);
         }
     }
+}
+
+/// True if `cpu` does not come to a thread of `priority` in its queue: it
+/// runs something more important, or its time slice is long over.
+fn passes_over(cpu: &PerCpu, priority: u8, now: u64) -> bool {
+    let s = &cpu.sched;
+    s.current_priority.load(Ordering::Relaxed) > priority || s.timeslice_end.load(Ordering::Relaxed) + 2 * quantum_ticks() < now
 }
 
 /// Asks one idle CPU (other than `cpu`) to look for work to steal.
@@ -664,9 +687,10 @@ fn switch_to(cpu: &'static PerCpu, next: Arc<Thread>) {
     next.last_cpu.store(cpu.index, Ordering::Relaxed);
     // First that it is here, then its priority: see `priority`.
     next.on_cpu.store(true, Ordering::SeqCst);
-    next.set_state(State::Running);
     let now = cpu::rdtsc();
+    // Before the state, by which others know that this slice counts.
     next.slice_start.store(now, Ordering::Relaxed);
+    next.set_state(State::Running);
     next.switches.fetch_add(1, Ordering::Relaxed);
     s.current_priority.store(next.priority(), Ordering::Relaxed);
     s.share.switch(next.has(priority::MULTIMEDIA), now);
