@@ -50,7 +50,8 @@ pub struct Pictures {
 
 /// What a change of size makes anew.
 struct Made {
-    chain: Chain,
+    /// None: the window is gone, and nothing will be seen.
+    chain: Option<Chain>,
     /// The chain's picture that is presented next.
     picture: u32,
     /// The program's textures, where they are not the chain's.
@@ -72,10 +73,19 @@ impl Made {
         let direct = desc.model.flips() && desc.buffers <= MAX_BUFFERS as u32;
         let device = &draws.gpu().device;
         let shown = if direct { desc.buffers } else { COPIED };
-        let mut chain = device.chain(window, desc.width, desc.height, on_screen(desc), shown).map_err(code)?;
-        let picture = chain.next().map_err(code)?;
-        let own = if direct { Vec::new() } else { textures(draws, desc).map_err(code)? };
-        let all: Vec<Texture> = if direct { (0..shown).map(|i| chain.texture(i).clone()).collect() } else { own.clone() };
+        let mut chain = match device.chain(window, desc.width, desc.height, on_screen(desc), shown) {
+            Ok(chain) => Some(chain),
+            Err(_) if gone(window) => None,
+            Err(why) => return Err(code(why)),
+        };
+        let picture = chain.as_mut().map_or(Ok(0), Chain::next).map_err(code)?;
+        let (own, all) = match &chain {
+            Some(chain) if direct => (Vec::new(), (0..shown).map(|i| chain.texture(i).clone()).collect()),
+            _ => {
+                let own = textures(draws, desc).map_err(code)?;
+                (own.clone(), own)
+            }
+        };
         let mut objects: Vec<_> = draws.buffers(&all, desc)?.into_iter().map(Some).collect();
         let fixed = objects.len() > 1;
         objects.resize_with(desc.buffers as usize, || None);
@@ -84,7 +94,8 @@ impl Made {
 
     fn texture(&self, buffer: usize) -> &Texture {
         let at = if self.fixed { buffer } else { (self.first + buffer) % self.textures() };
-        self.own.get(at).unwrap_or_else(|| self.chain.texture(at as u32))
+        let chains = || self.chain.as_ref().map(|chain| chain.texture(at as u32));
+        self.own.get(at).or_else(chains).expect("without a chain all are its own")
     }
 
     fn textures(&self) -> usize {
@@ -109,17 +120,23 @@ impl Made {
         let mut chain = draws.gpu().device.chain(window, desc.width, desc.height, on_screen(desc), COPIED).map_err(code)?;
         self.picture = chain.next().map_err(code)?;
         if self.own.is_empty() {
-            self.own = (0..self.objects.len()).map(|i| self.chain.texture(i as u32).clone()).collect();
+            self.own = (0..self.objects.len()).map(|i| self.texture(i).clone()).collect();
         }
-        (self.chain, self.presents) = (chain, 0);
+        (self.chain, self.presents) = (Some(chain), 0);
         Ok(())
+    }
+
+    fn present(&mut self, ready: &(Fence, u64), interval: u32, damage: &[[i32; 4]]) -> Result<(), Error> {
+        let chain = self.chain.as_mut().ok_or(Error::Invalid("the window is gone"))?;
+        chain.present_part(self.picture, (&ready.0, ready.1), interval, damage)
     }
 
     /// The last commands of a frame: its picture is ready for the screen.
     fn record(&self, list: &mut List, desc: &ChainDesc, colors: &mut Colors, gpu: &Gpu) -> Result<(), Error> {
         let turn = |texture: &Texture, before, after| Command::Barrier { buffer: None, texture: Some(texture.clone()), before, after };
         let part = |texture: &Texture| Part { texture: texture.clone(), mip: 0, layer: 0, plane: 0 };
-        let to = self.chain.texture(self.picture);
+        let Some(chain) = &self.chain else { return Ok(()) };
+        let to = chain.texture(self.picture);
         let Some(from) = self.own.get(self.first) else {
             list.push(turn(to, Use::Common, Use::Screen));
             return Ok(());
@@ -138,6 +155,11 @@ impl Made {
         list.push(turn(from, Use::CopyFrom, Use::Common));
         Ok(())
     }
+}
+
+/// Whether the window is not there any more.
+fn gone(window: usize) -> bool {
+    sys::IsWindow(window) == 0
 }
 
 /// The format of the chain's pictures.
@@ -201,8 +223,11 @@ impl Pictures {
 
     /// Goes on with a new chain of the kernel's, into which it copies.
     fn renew(&mut self) -> Result<(), i32> {
-        self.made.copied(&*self.draws, self.window, &self.desc)?;
-        self.over();
+        match self.made.copied(&*self.draws, self.window, &self.desc) {
+            Err(why) if !gone(self.window) => return Err(why),
+            Err(_) => {}
+            Ok(()) => self.over(),
+        }
         Ok(())
     }
 
@@ -274,7 +299,7 @@ impl Pictures {
     /// older kinds wait for each. `Err`: it would have to and may not.
     fn wait(&self, interval: u32, patient: bool) -> Result<(), i32> {
         let flips = self.desc.model.flips();
-        let chain = &self.made.chain;
+        let Some(chain) = &self.made.chain else { return Ok(()) };
         // What we hear of is a picture's leaving the screen, when the one
         // after it comes: so of two on their way one is on the screen. And a
         // buffer has to be left to draw into.
@@ -293,9 +318,9 @@ impl Pictures {
 
     /// Gives the kernel the picture; `turns`: the next buffer follows.
     fn show(&mut self, interval: u32, damage: &[[i32; 4]], turns: bool) -> Result<(), i32> {
-        let (mut fence, mut value) = self.finish()?;
-        if let Err(why) = self.made.chain.present_part(self.made.picture, (&fence, value), interval, damage) {
-            if sys::IsWindow(self.window) == 0 {
+        let mut ready = self.finish()?;
+        if let Err(why) = self.made.present(&ready, interval, damage) {
+            if gone(self.window) {
                 // Presents to a window that is gone succeed. The picture
                 // stays the program's; the screen's use of it is over like
                 // that of one that was shown, and `record` takes both alike.
@@ -309,16 +334,17 @@ impl Pictures {
             }
             // Another chain took the window; this one takes it back.
             self.renew()?;
-            (fence, value) = self.finish()?;
-            self.made.chain.present_part(self.made.picture, (&fence, value), interval, &[]).map_err(code)?;
+            ready = self.finish()?;
+            self.made.present(&ready, interval, &[]).map_err(code)?;
         }
         let made = &mut self.made;
+        let Some(chain) = &mut made.chain else { return Ok(()) };
         made.presents += 1;
         made.seen = true;
         if let Some(waitable) = self.pace.waitable() {
-            waitable.presented(made.presents, (fence, value), made.chain.released());
+            waitable.presented(made.presents, ready, chain.released());
         }
-        made.picture = made.chain.next().map_err(code)?;
+        made.picture = chain.next().map_err(code)?;
         if turns {
             made.turn(self.desc.model.flips());
         }
@@ -364,7 +390,7 @@ impl Presents for Pictures {
     }
 
     fn shown(&self) -> Result<Shown, i32> {
-        self.made.chain.shown().map_err(code)
+        self.made.chain.as_ref().map_or(Ok(Shown::default()), Chain::shown).map_err(code)
     }
 }
 

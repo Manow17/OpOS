@@ -61,6 +61,11 @@ fn chain(draws: &Arc<Drawing>, desc: &ChainDesc) -> Pictures {
     Pictures::new(draws.clone(), Pace::Device(Arc::default()), window, desc).unwrap()
 }
 
+/// A picture of the kernel's chain.
+fn on_screen(chain: &Pictures, at: u32) -> &Texture {
+    chain.made.chain.as_ref().unwrap().texture(at)
+}
+
 /// Frame `n` is `n` in every channel.
 fn draw(draws: &Drawing, chain: &Pictures, frame: u32) {
     let at = chain.index() as usize;
@@ -93,7 +98,7 @@ fn buffers_go_round() {
             draw(&draws, &chain, frame);
             let shown = chain.made.picture;
             assert_eq!(chain.present(0, 0, &[]), S_OK);
-            assert_eq!(frame_in(&draws, chain.made.chain.texture(shown)), frame, "{model:?} x{buffers}: what the screen got");
+            assert_eq!(frame_in(&draws, on_screen(&chain, shown)), frame, "{model:?} x{buffers}: what the screen got");
         }
         let seen: Vec<u32> = (0..wanted.len()).map(|i| frame_in(&draws, chain.made.texture(i))).collect();
         assert_eq!((seen.as_slice(), chain.count(), chain.index()), (wanted, 5, 0), "{model:?} x{buffers}");
@@ -127,7 +132,7 @@ fn samples_are_resolved_and_srgb_goes_as_it_is() {
         let shown = chain.made.picture;
         assert_eq!(draws.clear(chain.made.texture(0), [0.501; 4]), S_OK);
         assert_eq!(chain.present(1, 0, &[]), S_OK);
-        assert_eq!(draws.read(chain.made.chain.texture(shown)).unwrap() & 255, wanted, "{format:?} x{samples}");
+        assert_eq!(draws.read(on_screen(&chain, shown)).unwrap() & 255, wanted, "{format:?} x{samples}");
     }
 }
 
@@ -152,7 +157,7 @@ fn level_shown(draws: &Drawing, chain: &mut Pictures, level: f32) -> u32 {
     assert_eq!(draws.clear(chain.made.texture(0), [level; 4]), S_OK);
     assert_eq!(chain.present(1, 0, &[]), S_OK);
     let shown = (chain.made.picture + COPIED - 1) % COPIED;
-    draws.read(chain.made.chain.texture(shown)).unwrap() & 255
+    draws.read(on_screen(&chain, shown)).unwrap() & 255
 }
 
 /// Format 89: 384 of 1023 is black and 894 white.
@@ -277,7 +282,7 @@ fn another_size_starts_anew() {
 /// window, and a chain that lost it before has a new one of the kernel's.
 fn take_window(chain: &mut Pictures) {
     assert_eq!((chain.present(1, 0, &[]), chain.present(1, 0, &[])), (S_OK, S_OK));
-    assert!(chain.made.chain.released().wait(1, 50_000_000).unwrap());
+    assert!(chain.made.chain.as_ref().unwrap().released().wait(1, 50_000_000).unwrap());
     assert_eq!(chain.made.presents, 2);
 }
 
@@ -292,7 +297,7 @@ fn chains_take_turns_at_a_window() {
         let chain = &mut two[n % 2];
         draw(&draws, chain, n as u32);
         take_window(chain);
-        assert_eq!(frame_in(&draws, chain.made.chain.texture(0)), n as u32);
+        assert_eq!(frame_in(&draws, on_screen(&chain, 0)), n as u32);
     }
     assert_eq!((two[0].count(), two[1].count()), (6, 6));
 }
@@ -357,4 +362,22 @@ fn a_size_that_fails_changes_nothing() {
     assert_eq!(chain.resize_with(Arc::new(Never(draws.clone())), &desc(FLIP_DISCARD, 2)), DXGI_ERROR_UNSUPPORTED);
     draw(&draws, &chain, 9);
     assert_eq!((chain.index(), chain.desc.buffers, chain.present(1, 0, &[]), chain.count()), (1, 3, S_OK, 2));
+}
+
+#[test]
+fn a_chain_outlives_its_window() {
+    let draws = device(false);
+    for (model, buffers) in [(DISCARD, 1), (SEQUENTIAL, 2), (FLIP_SEQUENTIAL, 3), (FLIP_DISCARD, 2)] {
+        // Sized after its window went: the kernel has no chain for it.
+        let mut chain = Pictures::new(draws.clone(), Pace::Device(Arc::default()), 0, &desc(model, buffers)).unwrap();
+        assert!(chain.made.chain.is_none());
+        for frame in 1..=6 {
+            draw(&draws, &chain, frame);
+            assert_eq!(chain.present(1, 0, &[]), S_OK, "{model:?}");
+            assert_eq!(frame_in(&draws, chain.made.texture(0)), frame);
+        }
+        assert_eq!((chain.count(), chain.shown().unwrap()), (6, Shown::default()));
+        assert_eq!(chain.resize(&ChainDesc { width: 5, ..desc(model, buffers) }), S_OK);
+        assert_eq!(chain.present(0, 0, &[]), S_OK);
+    }
 }

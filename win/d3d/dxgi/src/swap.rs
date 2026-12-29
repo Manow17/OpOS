@@ -241,12 +241,13 @@ impl IDXGISwapChain::Methods for SwapChain {
     }
 
     unsafe fn GetFullscreenState(&self, full: *mut BOOL, target: *mut *mut c_void) -> i32 {
-        let is = self.screen.monitor().is_some();
+        let monitor = self.screen.monitor();
         // SAFETY: the program's pointers, or null: it need not ask for both.
         unsafe {
-            write(full, is.into(), S_OK);
+            write(full, monitor.is_some().into(), S_OK);
             if !target.is_null() {
-                let output = is.then(|| self.output()).flatten();
+                // The one it fills, whether its adapter has outputs or not.
+                let output = monitor.and_then(|monitor| self.factory.output_on(monitor));
                 hand(output.as_ref(), &IDXGIOutput::IIDS[0], target, S_OK);
             }
         }
