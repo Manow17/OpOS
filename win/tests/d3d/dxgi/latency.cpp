@@ -24,28 +24,33 @@ static void number(Device &device) {
     drop(D);
 }
 
-// Presents of an interval wait for the screen, others do not.
-static void pace(Device &device, DXGI_SWAP_EFFECT kind) {
-    auto S = chain(device, window, desc(kind, flips(kind) ? 4 : 1));
+// How long thirty presents take, in milliseconds.
+static double thirty(IDXGISwapChain4 *S, UINT interval, HRESULT &code) {
     LARGE_INTEGER frequency, from, to;
     QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&from);
+    for (int i = 0; i < 30 && SUCCEEDED(code = S->Present(interval, 0)); i++) {}
+    QueryPerformanceCounter(&to);
+    return 1000.0 * (to.QuadPart - from.QuadPart) / frequency.QuadPart;
+}
+
+// Presents of an interval wait for the screen, others do not. Thirty frames
+// take more than 90 ms, less those that may still be on their way: screens go
+// from 60 to 240 times a second.
+static void pace(Device &device, DXGI_SWAP_EFFECT kind) {
+    auto S = chain(device, window, desc(kind, flips(kind) ? 4 : 1));
     HRESULT code = S_OK;
     UINT refused = 0;
+    say("%s: without an interval it waited: %d, %08lx", name(kind), thirty(S, 0, code) > 90, (unsigned long)code);
     if (flips(kind)) {
         for (int i = 0; i < 12 && code == S_OK; i++) code = S->Present(2, DXGI_PRESENT_DO_NOT_WAIT);
         refused = code == DXGI_ERROR_WAS_STILL_DRAWING;
     }
-    QueryPerformanceCounter(&from);
-    for (int i = 0; i < 30 && SUCCEEDED(code = S->Present(1, 0)); i++) {}
-    QueryPerformanceCounter(&to);
-    // Thirty frames, less those that may still be on their way. Screens go
-    // from 60 to 240 times a second.
-    const double ms = 1000.0 * (to.QuadPart - from.QuadPart) / frequency.QuadPart;
     // With the older kinds Windows waits at every present, at every second one
     // or at none, as it likes, when nobody sees the window. Ours must wait, as
     // Microsoft documents.
-    const bool waited = ms > 90 || (!flips(kind) && !judge::ours());
-    say("%s: refuses to wait %u, then %08lx, waited for the screen: %d", name(kind), refused, (unsigned long)code, waited);
+    const bool waited = thirty(S, 1, code) > 90 || (!flips(kind) && !judge::ours());
+    say("  refuses to wait %u, then %08lx, waited for the screen: %d", refused, (unsigned long)code, waited);
     drop(S), device.settle();
 }
 
