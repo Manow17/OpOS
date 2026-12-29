@@ -64,7 +64,10 @@ impl Factory {
     /// The output most of a window is on.
     pub(crate) fn output_of(&self, window: usize) -> Option<Held<Output>> {
         const NEAREST: u32 = 2;
-        let monitor = sys::MonitorFromWindow(window, NEAREST);
+        self.output_on(sys::MonitorFromWindow(window, NEAREST))
+    }
+
+    pub(crate) fn output_on(&self, monitor: usize) -> Option<Held<Output>> {
         let with = self.adapters.iter().position(|listed| listed.screen)?;
         self.adapter(with as u32)?.output_of(monitor)
     }

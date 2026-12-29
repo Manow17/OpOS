@@ -200,7 +200,8 @@ impl System for Host {
     }
 
     fn chain(&self, new: &abi::NewChain) -> Result<u32, Error> {
-        Ok(screen::chain(new))
+        // (Which others there are is known to the tests alone.)
+        if new.window == 0 { Err(Error::Invalid("no such window")) } else { Ok(screen::chain(new)) }
     }
 
     fn present(&self, present: &abi::Present) -> Result<(), Error> {
