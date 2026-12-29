@@ -2581,7 +2581,7 @@ window on it or draws with its graphics card.
    one by one against WARP; no pass moves a Ballot over a branch (a test
    that fails when it may); an endless shader ends within 3 s, that device
    lost, a second one drawing on.
-9. **The layer grows.** `prepare` and `Backend::code`; pools; plain heaps, `pack_*`;
+9. **The layer grows.** *Done.* `prepare` and `Backend::code`; pools; plain heaps, `pack_*`;
    `Checks::Safe`; topology as a command; `ClearStorage`, `ResolveArea`,
    up to 16 pictures in a chain; one crew for a process; draws without
    targets sized by their viewport. The back ends `null`, software and Xe
@@ -2608,7 +2608,7 @@ window on it or draws with its graphics card.
     *Exit:* for every partition, domain and winding, 10,000 sets of factors
     (all special values among them): WARP's points and WARP's order. *Joined*
     (8, 10): scenes with patches agree with WARP.
-12. **What the runtimes share.** `opos-d3d-common`: the process's GPU, shaders
+12. **What the runtimes share.** *Done.* `opos-d3d-common`: the process's GPU, shaders
     from bytes to code on workers, pipelines by key, rings, barriers, the
     table of formats, linking of stages, `blit.rs` (mips, clears, stretched and
     converting copies, resolves), counts, private data.
@@ -2618,7 +2618,7 @@ window on it or draws with its graphics card.
     plain reference; formats' answers equal WARP's wherever the layer has
     the format.
     *Early:* `gpu()`, `Shaders`, `Ring`, `Tracker`, formats.
-13. **DXGI.** `opos-d3d-dxgi`: factories, adapters, outputs and modes, swap
+13. **DXGI.** *Done* but for what waits for 19 and 23. `opos-d3d-dxgi`: factories, adapters, outputs and modes, swap
     chains of every kind over `Draws`, latency, resizing, full screen, damage,
     statistics.
     *Side by side:* factories and outputs; flip chains; the older kinds; full
@@ -2627,7 +2627,7 @@ window on it or draws with its graphics card.
     ResizeBuffers, over a small `Draws` made for tests; chains made, sized and
     dropped 1,000 times leak nothing. *Joined* (15, 19, 23): the same with real
     devices; frame statistics; a proxy `dxgi.dll` (6).
-14. **Direct3D 11: the device and its objects.** Creation and feature levels,
+14. **Direct3D 11: the device and its objects.** *Done.* Creation and feature levels,
     buffers, textures, views, states, shaders, input layouts, queries' objects;
     every check of a description; CheckFeatureSupport and CheckFormatSupport.
     *Side by side:* resources; views and formats; states and shaders;
@@ -2635,7 +2635,7 @@ window on it or draws with its graphics card.
     *Exit:* C++ programs print the same as on WARP for every description in
     the measurements' lists; counts, private data and equal states too.
     *Early:* the objects' fields, before their checks.
-15. **Direct3D 11: contexts.** State with `Get`, hazards, binding, draws, Map,
+15. **Direct3D 11: contexts.** *Done* but for the stages of 10 and 11. State with `Get`, hazards, binding, draws, Map,
     copies, clears, queries, predication, deferred contexts, command lists,
     the multithread lock, DeviceContextState.
     *Side by side:* state and hazards; binding and draws; Map, copies and
@@ -2689,7 +2689,7 @@ window on it or draws with its graphics card.
     in the interpreter as `fxc`'s bytes do on WARP; the usual hundred mistakes
     give fxc's number and place; mutated sources give errors within the
     limits. *Early:* `Unit`.
-22. **HLSL, the writer, and `d3dcompiler_47.dll`.** DXBC from the form:
+22. **HLSL, the writer, and `d3dcompiler_47.dll`.** *Done.* DXBC from the form:
     registers, operations, signatures, reflection data; blobs, parts,
     stripping, `D3DReflect`, disassembly.
     *Side by side:* blobs and reflection (first: they need no compiler);

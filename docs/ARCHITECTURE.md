@@ -5708,7 +5708,7 @@ transfers), more than two channels out, and recording.
 | --- | --- |
 | 1 to 15 | programs, by class and level as on Windows |
 | 16 | the kernel's service threads (network, USB, display, input) |
-| 17 | the balancer: a thread ready for 4 s without running gets 15 for 6 ms |
+| 17 | the balancer: a thread that is ready, or waits for a mutex, for 4 s without running gets 15 for 6 ms; one no boost lifts goes to another processor |
 | 16 to 23 | multimedia threads (`avrt.dll`) |
 | 24 | the mixer alone |
 | 30 | the timers thread |
@@ -9146,7 +9146,9 @@ as the picture: games try things and read what comes back.
   dispatches that store into the same view there is one.
 * **Deferred contexts** write a command stream of their own with holds on
   what it names and copies of what was mapped; `ExecuteCommandList` plays it.
-  THREADING therefore says "command lists: no", as WARP does.
+  THREADING therefore says "command lists: no", as WARP does. A list keeps the
+  bytes its Maps gave: before anybody else writes into the buffer it moves
+  away from them, or the list's next run would draw the change.
 * **Queries** are parts that are added up, since a layer's query ends in its
   list. GetData with DONOTFLUSH never submits. Predication skips when the
   result *equals* the value given.
@@ -9156,8 +9158,9 @@ as the picture: games try things and read what comes back.
 * **Generated mips, UAV clears, blocks copied as numbers** are small draws,
   dispatches and copies through a buffer; one set for all three runtimes
   (`common/src/blit.rs`).
-* **Threads.** The device may be called from many threads. The context takes a
-  lock only when the program asks (`ID3D11Multithread`; on by default in 10).
+* **Threads.** The device may be called from many threads. Each context is one
+  lock around its state and its recorder; `ID3D11Multithread` gives programs
+  a lock of their own over several calls (on by default in 10).
 * **Direct3D 10 and 10.1** are other tables over the same objects.
   10's effects (`D3D10CreateEffectFromMemory`) are refused.
 

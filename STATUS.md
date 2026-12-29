@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-12-24 · **Version:** 0.1.0 · **Phase:** 8 (GPU) done but for its piece 27, the first start on a real chip, which waits until OpOS is finished: 26 of 27 pieces, the review of the phase among them, in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu); Phase 6 (networking) done: all thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking) and the review of the phase, and what the review left; the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); Phase 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 7 (audio and game input) done: all twenty-two pieces and the review of the phase, in [docs/ROADMAP.md](docs/ROADMAP.md#phase-7-audio-and-game-input), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#audio-and-game-input-phase-7)
+**Last updated:** 2026-12-29 · **Version:** 0.1.0 · **Phase:** 8 (GPU) done but for its piece 27, the first start on a real chip, which waits until OpOS is finished: 26 of 27 pieces, the review of the phase among them, in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu); Phase 6 (networking) done: all thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking) and the review of the phase, and what the review left; the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); Phase 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 7 (audio and game input) done: all twenty-two pieces and the review of the phase, in [docs/ROADMAP.md](docs/ROADMAP.md#phase-7-audio-and-game-input), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#audio-and-game-input-phase-7)
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -2144,11 +2144,26 @@ simulator too.
   GPU ends after about two seconds and its device is lost; others draw on.
   *Limits:* small triangles are drawn 1 to 4% slower than before; Xe-LP's
   compiler refuses the new words.
-* **HLSL** (piece 21): `opos-hlsl` reads HLSL up to model 5.1 into our form;
-  its shaders give what fxc's give on WARP, its layouts and messages are
-  compared with fxc's. *Limits:* it writes no bytecode yet (piece 22); 44 of 812
-  measured snippets differ from fxc a little, mostly after syntax errors;
-  structures with textures are refused in models 4.x.
+* **HLSL** (pieces 21 and 22): `opos-hlsl` reads HLSL up to model 5.1 and writes
+  bytecode, and `d3dcompiler_47.dll` compiles, reflects, strips and lists it.
+  Its shaders give what fxc's give on WARP; layouts, messages and reflection
+  are compared with fxc's. *Limits:* 44 of 812 measured snippets differ from fxc
+  a little, mostly after syntax errors; structures with textures are refused in
+  models 4.x; minimum precision counts in signatures only; no level 9 parts, no
+  debug information, no linking and no libraries.
+* **DXGI** (piece 13): factories, adapters, outputs and modes, swap chains of
+  all four kinds, latency, resizing, full screen and Alt+Enter; a mod's own
+  `dxgi.dll` that loads the system's works. *Limits:* with Direct3D 11 only so
+  far (19); frame statistics wait for piece 23; no stereo, 16 samples, sizes
+  above 16384, composition chains or `DuplicateOutput`; full screen was never
+  held against Windows, for the tests do not switch the PC's screen.
+* **Direct3D 11** (pieces 9, 12, 14 and 15): device, objects and contexts,
+  immediate and deferred, on the software GPU. 28 programs, 216 pictures and
+  every answer to a description agree with WARP, on Windows and in OpOS.
+  *Limits:* geometry, hull and domain shaders and stream output are kept as
+  state but draw nothing (pieces 10 and 11); no fences, shared resources or
+  `SetResourceMinLOD` (piece 20); two of a list's writes to the same bytes,
+  with a copy by the GPU between them, may come in the wrong order.
 * **What games ask of Windows** (piece 6): monitors and full-screen windows,
   Alt+Tab, locks of files, jobs, change notifications, tokens and access lists,
   certificates, `winhttp` and `wininet` over HTTP, the C runtimes' rest, gdi32's
@@ -2161,7 +2176,13 @@ simulator too.
   `advapi32`, so ntdll's calls for them are missing; threads' affinity is kept
   and not followed.
 * **The ground** (piece 7): the tables of DXGI and Direct3D 9 to 12, checked
-  against the SDK's headers. The Direct3D DLLs refuse until their pieces are in.
+  against the SDK's headers. Direct3D 9, 10 and 12 refuse until their pieces are
+  in.
+* **Who waits too long** (found by piece 5's tests): a boosted thread behind a
+  more important one goes to another processor, and who waited 10 ms for a
+  kernel mutex and comes next is handed it. Before, either could wait without
+  end. The way of a wake-up costs 27 instructions more where no processor is free
+  (measured with one processor).
 
 ### Phase 6's leftovers
 
