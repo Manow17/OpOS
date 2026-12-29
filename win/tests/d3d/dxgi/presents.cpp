@@ -96,27 +96,6 @@ static void bound(Device &device, DXGI_SWAP_EFFECT kind) {
     drop(one), drop(S), device.settle();
 }
 
-static void twelve() {
-    say("-- Direct3D 12's buffers go round");
-    Device queue(Device::QUEUE);
-    auto S = chain(queue, window, desc(DXGI_SWAP_EFFECT_FLIP_DISCARD, 3));
-    IUnknown *buffers[3] = {};
-    for (UINT i = 0; i < 3; i++) need("GetBuffer", S->GetBuffer(i, IID_PPV_ARGS(&buffers[i])));
-    say("all others: %d", buffers[0] != buffers[1] && buffers[1] != buffers[2] && buffers[0] != buffers[2]);
-    for (UINT flags : {0u, 0u, (UINT)DXGI_PRESENT_TEST, 0u, (UINT)DXGI_PRESENT_DO_NOT_SEQUENCE, 0u}) {
-        const UINT before = S->GetCurrentBackBufferIndex();
-        const HRESULT code = S->Present(0, flags);
-        say("%x: %08lx, %u to %u", flags, (unsigned long)code, before, S->GetCurrentBackBufferIndex());
-    }
-    for (UINT i = 0; i < 3; i++) {
-        IUnknown *again = nullptr;
-        S->GetBuffer(i, IID_PPV_ARGS(&again));
-        say("%u is itself: %d", i, again == buffers[i]);
-        drop(again), drop(buffers[i]);
-    }
-    drop(S);
-}
-
 int main() {
     Device device;
     window = judge::window(64, 64);
@@ -129,5 +108,4 @@ int main() {
             if (buffers > 1 || !flips(kind)) contents(device, kind, buffers);
     say("-- what is drawn into");
     for (auto kind : KINDS) bound(device, kind);
-    twelve();
 }

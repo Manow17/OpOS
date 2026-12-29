@@ -160,7 +160,9 @@ impl System for Host {
     }
 
     fn signal(&self, point: Point) -> Result<(), Error> {
-        raise(point)
+        raise(point)?;
+        screen::look();
+        Ok(())
     }
 
     fn wait(&self, points: &[Point], all: bool, timeout: i64) -> Result<bool, Error> {

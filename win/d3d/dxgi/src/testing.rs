@@ -1,7 +1,7 @@
-//! A device for tests: chains get their buffers from it, which can be
-//! cleared, read, bound and held, all with the software GPU. On the host
-//! programs get one from `OposTestDevice`; `win/tests/d3d/dxgi/chains.h`
-//! draws with it until Direct3D 11 does.
+//! A device for tests: chains get their buffers from it, which the crate's
+//! own tests clear and read, all with the software GPU. On the host programs
+//! get a queue of its kind from `OposTestQueue` (`win/tests/d3d/dxgi/chains.h`),
+//! until Direct3D 12 has one.
 
 use crate::com::Com;
 use crate::device::{IDrawsSource, Settings, Source};
@@ -10,61 +10,41 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, Ordering};
-use opos_com::{E_FAIL, E_INVALIDARG, E_POINTER, Guid, S_OK, guid};
+use core::sync::atomic::Ordering;
+use opos_com::{E_FAIL, E_INVALIDARG, Guid, S_OK};
 use opos_d3d_abi::d3d11::{ID3D11DeviceChild, ID3D11Resource, ID3D11Texture2D, ID3D11Texture2D1};
 use opos_d3d_abi::dxgi::*;
-use opos_d3d_abi::{BOOL, Counts, Face, Held, IUnknown, Object, interface};
+use opos_d3d_abi::{Counts, Face, Held, IUnknown, Object};
 use opos_d3d_common::{Gpu, Lock};
 use opos_gpu::{Fence, Hold, List};
-use opos_gputypes::{Area, Attachment, Command, Part, Texture, Use};
+use opos_gputypes::Texture;
 use opos_winabi::gpu::QUEUE_GRAPHICS;
 
-const OWN_BUFFER: Guid = guid("6f704f53-0d13-4d5e-9c1a-5d4758490003");
-
-interface! {
-    /// `buffer`: a back buffer, by any of its interfaces. `Read` gives its
-    /// first texel, of a format with four bytes; `View` something that shows
-    /// it; `Bind` makes it the one that is drawn into, or with null none.
-    ITestDevice: IUnknown = guid("6f704f53-0d13-4d5e-9c1a-5d4758490004"); {
-        fn Clear(buffer: *mut c_void, color: *const f32) -> i32;
-        fn Read(buffer: *mut c_void, texel: *mut u32) -> i32;
-        fn View(buffer: *mut c_void, view: *mut *mut c_void) -> i32;
-        fn Bind(buffer: *mut c_void);
-        fn IsBound() -> BOOL;
-    }
-}
-
-/// OposTestDevice; `queue`: like Direct3D 12's.
+/// OposTestQueue: a chain takes it as it would Direct3D 12's.
 ///
 /// # Safety
 /// `out` can be written.
 #[cfg_attr(feature = "host", unsafe(no_mangle))]
-pub unsafe extern "system" fn OposTestDevice(queue: BOOL, out: *mut *mut c_void) -> i32 {
-    let made = default_adapter(true).and_then(|adapter| Device::new(adapter, queue.is()));
+pub unsafe extern "system" fn OposTestQueue(out: *mut *mut c_void) -> i32 {
+    let made = default_adapter(true).and_then(|adapter| Device::new(adapter, true));
     // SAFETY: the caller's word.
-    unsafe { crate::answers::hand(made.as_ref().ok(), &ITestDevice::IIDS[0], out, made.as_ref().err().copied().unwrap_or(E_FAIL)) }
+    unsafe { crate::answers::hand(made.as_ref().ok(), &IUnknown::IIDS[0], out, made.as_ref().err().copied().unwrap_or(E_FAIL)) }
 }
 
 pub struct Device {
     device: Face<IDXGIDevice1::Table>,
     source: Face<IDrawsSource::Table>,
-    test: Face<ITestDevice::Table>,
     counts: Counts,
     draws: Arc<Drawing>,
     settings: Arc<Settings>,
     adapter: Held<Adapter>,
 }
 
-/// The buffer that is drawn into.
-type Bound = Arc<Lock<Option<Held<Buffer>>>>;
-
 /// What it draws with.
 pub struct Drawing {
     gpu: Arc<Gpu>,
     fence: Fence,
     value: Lock<u64>,
-    bound: Bound,
     /// An object for each back buffer.
     queue: bool,
 }
@@ -73,11 +53,10 @@ impl Device {
     pub fn new(adapter: Held<Adapter>, queue: bool) -> Result<Held<Device>, i32> {
         let gpu = adapter.gpu()?;
         let fence = gpu.device.fence(0).map_err(code)?;
-        let draws = Arc::new(Drawing { gpu, fence, value: Lock::new(0), bound: Bound::default(), queue });
+        let draws = Arc::new(Drawing { gpu, fence, value: Lock::new(0), queue });
         Ok(Held::new(|this| Device {
             device: Face::new(&IDXGIDevice1::Of::<Device>::TABLE, this),
             source: Face::new(&IDrawsSource::Of::<Device>::TABLE, this),
-            test: Face::new(&ITestDevice::Of::<Device>::TABLE, this),
             counts: Counts::new(),
             draws,
             settings: Arc::default(),
@@ -101,34 +80,6 @@ impl Drawing {
         *value += 1;
         Ok((self.fence.clone(), *value))
     }
-
-    pub fn clear(&self, texture: &Texture, color: [f32; 4]) -> i32 {
-        let turn = |before, after| Command::Barrier { buffer: None, texture: Some(texture.clone()), before, after };
-        let target = Attachment { part: whole(texture), format: texture.desc.format, layers: 1 };
-        let done = self.submit(&mut |list| {
-            list.push(turn(Use::Common, Use::Target));
-            list.push(Command::ClearColor { target: target.clone(), color, areas: Vec::new() });
-            list.push(turn(Use::Target, Use::Common));
-        });
-        done.err().unwrap_or(S_OK)
-    }
-
-    pub fn read(&self, texture: &Texture) -> Result<u32, i32> {
-        let to = self.gpu.device.buffer(256).map_err(code)?;
-        let turn = |before, after| Command::Barrier { buffer: None, texture: Some(texture.clone()), before, after };
-        let (fence, value) = self.submit(&mut |list| {
-            list.push(turn(Use::Common, Use::CopyFrom));
-            list.push(Command::Download { from: whole(texture), area: Area { x0: 0, y0: 0, z0: 0, x1: 1, y1: 1, z1: 1 }, to: to.clone(), row: 256, slice: 256 });
-            list.push(turn(Use::CopyFrom, Use::Common));
-        })?;
-        fence.wait(value, -1).map_err(code)?;
-        // SAFETY: the buffer's memory is mapped, and the GPU is done with it.
-        Ok(unsafe { to.memory.cpu.add(to.offset as usize).cast::<u32>().read() })
-    }
-}
-
-fn whole(texture: &Texture) -> Part {
-    Part { texture: texture.clone(), mip: 0, layer: 0, plane: 0 }
 }
 
 impl Draws for Drawing {
@@ -138,7 +89,7 @@ impl Draws for Drawing {
 
     fn buffers(&self, textures: &[Texture], desc: &ChainDesc) -> Result<Vec<Box<dyn BackBuffer>>, i32> {
         let made = textures[..if self.queue { textures.len() } else { 1 }].iter();
-        Ok(made.map(|texture| Box::new(Shown { buffer: Buffer::new(texture, desc), bound: self.bound.clone() }) as Box<dyn BackBuffer>).collect())
+        Ok(made.map(|texture| Box::new(Shown(Buffer::new(texture, desc))) as Box<dyn BackBuffer>).collect())
     }
 
     fn finish(&self, last: &mut dyn FnMut(&mut List)) -> Result<(Fence, u64), i32> {
@@ -151,30 +102,22 @@ impl Draws for Drawing {
 }
 
 /// The chain's hold on a buffer.
-struct Shown {
-    buffer: Held<Buffer>,
-    bound: Bound,
-}
+struct Shown(Held<Buffer>);
 
 impl BackBuffer for Shown {
     fn query(&self, iid: &Guid) -> Option<*mut c_void> {
-        self.buffer.give(iid)
+        self.0.give(iid)
     }
 
     fn free(&self) -> bool {
-        self.buffer.counts.refs.load(Ordering::Acquire) == 0 && self.buffer.views.load(Ordering::Acquire) == 0
+        self.0.counts.refs.load(Ordering::Acquire) == 0
     }
 
     fn show(&self, texture: &Texture) {
-        *self.buffer.picture.lock() = texture.clone();
+        *self.0.picture.lock() = texture.clone();
     }
 
-    fn unbind(&self) {
-        let mut bound = self.bound.lock();
-        if bound.as_ref().is_some_and(|b| core::ptr::eq(&**b, &*self.buffer)) {
-            *bound = None;
-        }
-    }
+    fn unbind(&self) {}
 }
 
 struct Buffer {
@@ -182,7 +125,6 @@ struct Buffer {
     surface: Face<IDXGISurface2::Table>,
     resource: Face<IDXGIResource1::Table>,
     counts: Counts,
-    views: AtomicU32,
     picture: Lock<Texture>,
     /// DXGI's number, which the picture's need not be.
     format: u32,
@@ -195,21 +137,9 @@ impl Buffer {
             surface: Face::new(&IDXGISurface2::Of::<Buffer>::TABLE, this),
             resource: Face::new(&IDXGIResource1::Of::<Buffer>::TABLE, this),
             counts: Counts::new(),
-            views: AtomicU32::new(0),
             picture: Lock::new(texture.clone()),
             format: desc.number,
         })
-    }
-
-    /// The program's buffer, if it is one of ours.
-    ///
-    /// # Safety
-    /// `pointer` is null or an interface pointer.
-    unsafe fn of(pointer: *mut c_void) -> Option<Held<Buffer>> {
-        // SAFETY: the caller's word.
-        let face = unsafe { Com::ask(pointer, &OWN_BUFFER) }.ok()?;
-        // SAFETY: only buffers answer that IID, with one of their faces.
-        Some(unsafe { Held::of(opos_d3d_abi::object::<Buffer>(face.pointer())) })
     }
 }
 
@@ -219,8 +149,7 @@ impl Object for Buffer {
     }
 
     fn query(&self, iid: &Guid) -> Option<*mut c_void> {
-        let texture = self.texture.answers(iid, ID3D11Texture2D1::IIDS).or_else(|| self.texture.answers(iid, &[OWN_BUFFER]));
-        texture.or_else(|| self.surface.answers(iid, IDXGISurface2::IIDS)).or_else(|| self.resource.answers(iid, IDXGIResource1::IIDS))
+        self.texture.answers(iid, ID3D11Texture2D1::IIDS).or_else(|| self.surface.answers(iid, IDXGISurface2::IIDS)).or_else(|| self.resource.answers(iid, IDXGIResource1::IIDS))
     }
 }
 
@@ -242,35 +171,13 @@ impl IDXGISurface::Methods for Buffer {
     }
 }
 
-struct View {
-    face: Face<IUnknown::Table>,
-    counts: Counts,
-    buffer: Held<Buffer>,
-}
-
-impl Object for View {
-    fn counts(&self) -> &Counts {
-        &self.counts
-    }
-
-    fn query(&self, iid: &Guid) -> Option<*mut c_void> {
-        self.face.answers(iid, IUnknown::IIDS)
-    }
-}
-
-impl Drop for View {
-    fn drop(&mut self) {
-        self.buffer.views.fetch_sub(1, Ordering::Release);
-    }
-}
-
 impl Object for Device {
     fn counts(&self) -> &Counts {
         &self.counts
     }
 
     fn query(&self, iid: &Guid) -> Option<*mut c_void> {
-        self.device.answers(iid, IDXGIDevice1::IIDS).or_else(|| self.source.answers(iid, IDrawsSource::IIDS)).or_else(|| self.test.answers(iid, ITestDevice::IIDS))
+        self.device.answers(iid, IDXGIDevice1::IIDS).or_else(|| self.source.answers(iid, IDrawsSource::IIDS))
     }
 }
 
@@ -314,40 +221,39 @@ impl IDrawsSource::Methods for Device {
     }
 }
 
-impl ITestDevice::Methods for Device {
-    unsafe fn Clear(&self, buffer: *mut c_void, color: *const f32) -> i32 {
-        // SAFETY: the program's pointers.
-        let (Some(buffer), Some(color)) = (unsafe { Buffer::of(buffer) }, unsafe { color.cast::<[f32; 4]>().as_ref() }) else { return E_INVALIDARG };
-        let picture = buffer.picture.lock().clone();
-        self.draws.clear(&picture, *color)
-    }
+/// What only the crate's own tests do with it.
+#[cfg(test)]
+mod drawing {
+    use super::*;
+    use opos_gputypes::{Area, Attachment, Command, Part, Use};
 
-    unsafe fn Read(&self, buffer: *mut c_void, texel: *mut u32) -> i32 {
-        // SAFETY: the program's pointer.
-        let Some(buffer) = (unsafe { Buffer::of(buffer) }) else { return E_INVALIDARG };
-        let picture = buffer.picture.lock().clone();
-        match self.draws.read(&picture) {
-            // SAFETY: as above.
-            Ok(now) => unsafe { crate::answers::write(texel, now, E_INVALIDARG) },
-            Err(why) => why,
+    impl Drawing {
+        pub fn clear(&self, texture: &Texture, color: [f32; 4]) -> i32 {
+            let turn = |before, after| Command::Barrier { buffer: None, texture: Some(texture.clone()), before, after };
+            let target = Attachment { part: whole(texture), format: texture.desc.format, layers: 1 };
+            let done = self.submit(&mut |list| {
+                list.push(turn(Use::Common, Use::Target));
+                list.push(Command::ClearColor { target: target.clone(), color, areas: Vec::new() });
+                list.push(turn(Use::Target, Use::Common));
+            });
+            done.err().unwrap_or(S_OK)
+        }
+
+        pub fn read(&self, texture: &Texture) -> Result<u32, i32> {
+            let to = self.gpu.device.buffer(256).map_err(code)?;
+            let turn = |before, after| Command::Barrier { buffer: None, texture: Some(texture.clone()), before, after };
+            let (fence, value) = self.submit(&mut |list| {
+                list.push(turn(Use::Common, Use::CopyFrom));
+                list.push(Command::Download { from: whole(texture), area: Area { x0: 0, y0: 0, z0: 0, x1: 1, y1: 1, z1: 1 }, to: to.clone(), row: 256, slice: 256 });
+                list.push(turn(Use::CopyFrom, Use::Common));
+            })?;
+            fence.wait(value, -1).map_err(code)?;
+            // SAFETY: the buffer's memory is mapped, and the GPU is done with it.
+            Ok(unsafe { to.memory.cpu.add(to.offset as usize).cast::<u32>().read() })
         }
     }
 
-    unsafe fn View(&self, buffer: *mut c_void, view: *mut *mut c_void) -> i32 {
-        // SAFETY: the program's pointers.
-        let (Some(buffer), Some(view)) = (unsafe { Buffer::of(buffer) }, unsafe { view.as_mut() }) else { return E_POINTER };
-        buffer.views.fetch_add(1, Ordering::Relaxed);
-        let made = Held::new(|this| View { face: Face::new(&IUnknown::Of::<View>::TABLE, this), counts: Counts::new(), buffer });
-        *view = made.give(&IUnknown::IIDS[0]).unwrap_or(core::ptr::null_mut());
-        S_OK
-    }
-
-    unsafe fn Bind(&self, buffer: *mut c_void) {
-        // SAFETY: the program's pointer.
-        *self.draws.bound.lock() = unsafe { Buffer::of(buffer) };
-    }
-
-    unsafe fn IsBound(&self) -> BOOL {
-        self.draws.bound.lock().is_some().into()
+    fn whole(texture: &Texture) -> Part {
+        Part { texture: texture.clone(), mip: 0, layer: 0, plane: 0 }
     }
 }

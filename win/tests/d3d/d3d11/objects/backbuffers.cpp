@@ -52,7 +52,7 @@ static UINT cleared(ID3D11Texture2D *back, DXGI_FORMAT as, const float (&color)[
 
 int main() {
     HWND window = judge::window(40, 20);
-    Device device(Device::REAL);
+    Device device;
     need("a device", device.device->QueryInterface(&eleven));
     for (UINT format : {28, 29, 87, 91, 10, 24, 89}) {
         for (auto kind : {DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_DISCARD}) {

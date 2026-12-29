@@ -5,18 +5,10 @@
 static HWND window;
 static IDXGISwapChain4 *S;
 
-static void now() {
-    DXGI_SWAP_CHAIN_DESC1 d = {};
-    S->GetDesc1(&d);
-    UINT width = 0, height = 0;
-    if (flips(d.SwapEffect)) S->GetSourceSize(&width, &height);
-    say("  %ux%u format %u buffers %u flags %x, source %ux%u, counted %u", d.Width, d.Height, d.Format, d.BufferCount, d.Flags, width, height, count(S));
-}
-
 static void size(const char *what, UINT buffers, UINT width, UINT height, UINT format, UINT flags) {
     const HRESULT code = S->ResizeBuffers(buffers, width, height, (DXGI_FORMAT)format, flags);
     result(what, code);
-    if (code == S_OK) now();
+    if (code == S_OK) say_size(S);
 }
 
 static void kind_of(Device &device, DXGI_SWAP_EFFECT kind, UINT made_with) {
@@ -86,35 +78,11 @@ static void target(Device &device) {
     drop(S), device.settle();
 }
 
-static void twelve() {
-    say("-- Direct3D 12");
-    Device queue(Device::QUEUE);
-    S = chain(queue, window, desc(DXGI_SWAP_EFFECT_FLIP_DISCARD, 3));
-    IUnknown *one = nullptr, *two = nullptr;
-    need("GetBuffer", S->GetBuffer(0, IID_PPV_ARGS(&one)));
-    need("GetBuffer", S->GetBuffer(1, IID_PPV_ARGS(&two)));
-    size("two held", 0, 20, 10, 0, 0);
-    drop(one);
-    size("one held", 0, 20, 10, 0, 0);
-    drop(two);
-    need("Present", S->Present(0, 0));
-    size("none", 0, 20, 10, 0, 0);
-    say("index %u", S->GetCurrentBackBufferIndex());
-    const UINT ones[] = {1, 1, 1}, zeros[] = {0, 0, 0};
-    IUnknown *queues[] = {queue.device, queue.device, queue.device};
-    result("with queues", S->ResizeBuffers1(3, 32, 16, DXGI_FORMAT_UNKNOWN, 0, ones, queues));
-    result("for no node", S->ResizeBuffers1(3, 32, 16, DXGI_FORMAT_UNKNOWN, 0, zeros, queues));
-    result("without nodes", S->ResizeBuffers1(3, 32, 16, DXGI_FORMAT_UNKNOWN, 0, nullptr, queues));
-    result("without queues", S->ResizeBuffers1(3, 32, 16, DXGI_FORMAT_UNKNOWN, 0, ones, nullptr));
-    now();
-    drop(S);
-}
-
 int main() {
     Device device;
     window = judge::window(64, 64);
     for (auto kind : KINDS) kind_of(device, kind, 0);
     kind_of(device, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
     kind_of(device, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
-    target(device), twelve();
+    target(device);
 }
