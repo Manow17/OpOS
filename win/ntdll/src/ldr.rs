@@ -768,12 +768,14 @@ pub fn load_with(name: &[u16], search: &Search, resolve: bool) -> Result<*mut Mo
     for c in candidates(&name, &canon, search) {
         match c {
             Candidate::Known => {
-                if let Some(m) = find_loaded(&canon) {
+                // A program's own DLL of the same name is another one: a
+                // mod's dxgi.dll loads the system's by its full path.
+                let mut p = utf16(SYSTEM_DIR);
+                p.extend_from_slice(&canon);
+                if let Some(m) = find_loaded_path(&p) {
                     return addref(m);
                 }
                 if let Ok(b) = map_known(&canon) {
-                    let mut p = utf16(SYSTEM_DIR);
-                    p.extend_from_slice(&canon);
                     mapped = Some((b, p, true));
                     break;
                 }
