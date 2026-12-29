@@ -116,10 +116,10 @@ impl Pre<'_, '_> {
             }
         };
         let mut p = self.word()?;
-        let mut params = None;
+        let (mut params, mut number) = (None, None);
         if p.is(Punct::OpenParen) && !p.space {
-            let Some(found) = self.params()? else { return Ok(()) };
-            params = Some(found);
+            let Some((found, count)) = self.params()? else { return Ok(()) };
+            (params, number) = (Some(found), Some(count));
             p = self.word()?;
         }
         let (mut body, mut slots) = (Vec::new(), Vec::new());
@@ -131,13 +131,14 @@ impl Pre<'_, '_> {
             body.push(p);
             p = self.word()?;
         }
-        let made = Macro { params: params.map(|p| p.len()), body: body.into(), slots };
+        let made = Macro { params: number, body: body.into(), slots };
         self.set(name, made, p.at)
     }
 
-    /// The names in parentheses, and which of them each is, from 1.
-    fn params(&mut self) -> Got<Option<BTreeMap<Name, usize>>> {
-        let mut params = BTreeMap::new();
+    /// The names in parentheses, which of them each is, from 1, and how many
+    /// there are. Of two alike the first counts.
+    fn params(&mut self) -> Got<Option<(BTreeMap<Name, usize>, usize)>> {
+        let (mut params, mut number) = (BTreeMap::new(), 0);
         loop {
             let p = self.word()?;
             let Tok::Name(name) = p.tok else {
@@ -145,16 +146,17 @@ impl Pre<'_, '_> {
                 self.nothing_more()?;
                 return Ok(None);
             };
-            let number = params.len() + 1;
-            if params.insert(name, number).is_some() {
+            number += 1;
+            if params.contains_key(&name) {
                 let text = self.names.text(name);
                 self.fault(p.at, 1511, format_args!("duplicate macro parameter '{text}'"));
-                return Ok(None);
+            } else {
+                params.insert(name, number);
             }
             let p = self.word()?;
             match p.tok {
                 Tok::Punct(Punct::Comma) => {}
-                Tok::Punct(Punct::CloseParen) => return Ok(Some(params)),
+                Tok::Punct(Punct::CloseParen) => return Ok(Some((params, number))),
                 _ => {
                     self.unexpected(p);
                     self.nothing_more()?;
